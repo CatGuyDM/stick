@@ -2,7 +2,7 @@
 
 Stick is an iPhone app for doing everyday work on an HPC cluster over SSH: paste a block of shell commands, run it on the cluster, read the output, and copy it back cleanly. Commands come in and results go out through the clipboard and the share sheet; the app itself only ever talks to your cluster.
 
-> **Status: early development.** Milestone M0 (project skeleton) is in progress. Nothing is usable yet. ,
+> **Status: early development.** Milestone M0 (project skeleton) is in progress. Nothing is usable yet. ,,
 
 ## Planned for version 1
 
