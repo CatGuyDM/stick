@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Package tests and app tests
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      # GitHub's macOS 26 image has Xcode 26.6 at most (December 2026). The project
+      # is saved in an Xcode 26-compatible format so that this Xcode can open it.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Cache Swift packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .build/spm
+            Packages/StickCore/.build
+          key: spm-${{ runner.os }}-xcode26.6-${{ hashFiles('**/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-xcode26.6-
+
+      - name: Test StickCore (swift test)
+        working-directory: Packages/StickCore
+        run: swift test
+
+      # -skipPackagePluginValidation: SwiftTerm runs its own build plugin, which
+      #   Xcode asks you to trust on your Mac; CI cannot click that prompt.
+      # CODE_SIGNING_ALLOWED=NO: simulator builds need no signing.
+      # -skip-testing:StickUITests: UI tests join CI in M6.
+      - name: Build and test the app (iOS simulator)
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project Stick.xcodeproj \
+            -scheme Stick \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.5' \
+            -clonedSourcePackagesDirPath .build/spm \
+            -skipPackagePluginValidation \
+            -skip-testing:StickUITests \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify

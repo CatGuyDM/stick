@@ -1,19 +1,22 @@
-//
-//  ContentView.swift
-//  Stick
-//
-//  Created by Drew Mozinski on 12/29/26.
-//
-
+import StickCore
 import SwiftUI
 
+/// Placeholder screen for M0: proves the app builds, links StickCore and runs on the phone.
 struct ContentView: View {
     var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
+        VStack(spacing: 12) {
+            Image(systemName: "terminal")
+                .font(.system(size: 44))
                 .foregroundStyle(.tint)
-            Text("Hello, world!")
+                .accessibilityHidden(true)
+            Text("Stick")
+                .font(.largeTitle.bold())
+            Text("Run your cluster work from your phone.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Text("Version \(StickCore.version), skeleton build")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
         }
         .padding()
     }
