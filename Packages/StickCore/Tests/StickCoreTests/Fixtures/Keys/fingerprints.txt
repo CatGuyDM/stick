@@ -1,0 +1,3 @@
+test_ed25519 SHA256:w5zUvMG/bsOODR+9EGZdnP8IRPUZRV1PQ+0eKxlBnak
+test_ed25519_passphrase SHA256:K0C3jv8pTL9+QG7a3ocUrpw7VyljrRTHZAbjYF9IiVM
+test_rsa SHA256:aWihsOCEvn3SHljZC1r7olaXLLxvc94WH/jK2m26OVk

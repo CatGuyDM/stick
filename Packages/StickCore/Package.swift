@@ -26,7 +26,8 @@ let package = Package(
         ),
         .testTarget(
             name: "StickCoreTests",
-            dependencies: ["StickCore"]
+            dependencies: ["StickCore"],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )
