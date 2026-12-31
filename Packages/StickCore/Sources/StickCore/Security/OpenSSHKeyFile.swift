@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// The readable part of an OpenSSH private key file.
@@ -26,8 +25,7 @@ public struct OpenSSHKeyFile: Sendable, Equatable {
 
     /// The fingerprint as `ssh-keygen -l` prints it: `SHA256:` and 43 base64 characters.
     public var fingerprint: String {
-        let digest = Data(SHA256.hash(data: publicKeyBlob))
-        return "SHA256:" + digest.base64EncodedString().replacingOccurrences(of: "=", with: "")
+        SSHPublicKey.fingerprint(ofBlob: publicKeyBlob)
     }
 
     /// The public key as one line of an `authorized_keys` file, without a comment.
