@@ -1,27 +1,37 @@
 import StickCore
 import SwiftUI
 
-/// Placeholder screen for M0: proves the app builds, links StickCore and runs on the phone.
+/// The home screen. M1 adds the SSH key; later milestones add connections and runs.
 struct ContentView: View {
+    @Environment(AppModel.self) private var model
+
     var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.system(size: 44))
-                .foregroundStyle(.tint)
-                .accessibilityHidden(true)
-            Text("Stick")
-                .font(.largeTitle.bold())
-            Text("Run your cluster work from your phone.")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Text("Version \(StickCore.version), skeleton build")
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
+        NavigationStack {
+            List {
+                Section("SSH key") {
+                    NavigationLink {
+                        KeyView()
+                    } label: {
+                        LabeledContent("Key", value: keyStatus)
+                    }
+                }
+                Section {
+                    Text("Version \(StickCore.version)")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Stick")
+            .task { await model.refresh() }
         }
-        .padding()
+    }
+
+    private var keyStatus: String {
+        guard model.keyInfo != nil else { return "None" }
+        return model.isUnlocked ? "Unlocked" : "Locked"
     }
 }
 
 #Preview {
     ContentView()
+        .environment(AppModel(store: InMemoryKeyStore()))
 }

@@ -2,9 +2,12 @@ import Foundation
 import LocalAuthentication
 import Security
 
-/// Keeps keys in the Keychain as items for this iPhone only, which need Face ID or the
-/// passcode to read (`SecAccessControl` with user presence). They are never synced or
-/// backed up. The public details sit in the item's attributes, readable without Face ID.
+/// Keeps keys in the Keychain, for this iPhone only: never synced or backed up.
+///
+/// Each key is two items. The private key needs Face ID or the passcode to read
+/// (`SecAccessControl` with user presence). Its public details sit in a second item
+/// without that lock, so Stick can show which key is saved without asking for Face ID:
+/// on a device, even the attributes of a locked item can need Face ID to read.
 public struct KeychainKeyStore: KeyStore {
     /// The Keychain service the items are filed under.
     public let service: String
@@ -20,34 +23,31 @@ public struct KeychainKeyStore: KeyStore {
             throw KeyStoreError.keychain(errSecParam)
         }
         try await delete(name: name)
-        var item = baseQuery(name: name)
-        item[kSecAttrGeneric as String] = try JSONEncoder().encode(StoredKeyInfo(key))
-        item[kSecAttrAccessControl as String] = access
-        item[kSecValueData as String] = key.rawPrivateKey
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeyStoreError.keychain(status)
-        }
+
+        var privateItem = query(account: name)
+        privateItem[kSecAttrAccessControl as String] = access
+        privateItem[kSecValueData as String] = key.rawPrivateKey
+        try add(privateItem)
+
+        var infoItem = query(account: infoAccount(name))
+        infoItem[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        infoItem[kSecValueData as String] = try JSONEncoder().encode(StoredKeyInfo(key))
+        try add(infoItem)
     }
 
     public func info(name: String) async throws -> StoredKeyInfo? {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        var query = baseQuery(name: name)
-        query[kSecReturnAttributes as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecUseAuthenticationContext as String] = context
+        var request = query(account: infoAccount(name))
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound {
             return nil
         }
         guard status == errSecSuccess else {
             throw KeyStoreError.keychain(status)
         }
-        guard let attributes = result as? [String: Any],
-              let data = attributes[kSecAttrGeneric as String] as? Data
-        else {
+        guard let data = result as? Data else {
             throw KeyStoreError.unreadable
         }
         return try JSONDecoder().decode(StoredKeyInfo.self, from: data)
@@ -59,12 +59,12 @@ public struct KeychainKeyStore: KeyStore {
             DispatchQueue.global(qos: .userInitiated).async {
                 let context = LAContext()
                 context.localizedReason = reason
-                var query = baseQuery(name: name)
-                query[kSecReturnData as String] = true
-                query[kSecMatchLimit as String] = kSecMatchLimitOne
-                query[kSecUseAuthenticationContext as String] = context
+                var request = query(account: name)
+                request[kSecReturnData as String] = true
+                request[kSecMatchLimit as String] = kSecMatchLimitOne
+                request[kSecUseAuthenticationContext as String] = context
                 var result: CFTypeRef?
-                let status = SecItemCopyMatching(query as CFDictionary, &result)
+                let status = SecItemCopyMatching(request as CFDictionary, &result)
                 switch status {
                 case errSecSuccess:
                     if let data = result as? Data {
@@ -84,17 +84,30 @@ public struct KeychainKeyStore: KeyStore {
     }
 
     public func delete(name: String) async throws {
-        let status = SecItemDelete(baseQuery(name: name) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
+        for account in [name, infoAccount(name)] {
+            let status = SecItemDelete(query(account: account) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw KeyStoreError.keychain(status)
+            }
+        }
+    }
+
+    private func infoAccount(_ name: String) -> String {
+        name + ".info"
+    }
+
+    private func add(_ item: [String: Any]) throws {
+        let status = SecItemAdd(item as CFDictionary, nil)
+        guard status == errSecSuccess else {
             throw KeyStoreError.keychain(status)
         }
     }
 
-    private func baseQuery(name: String) -> [String: Any] {
+    private func query(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: name,
+            kSecAttrAccount as String: account,
             kSecUseDataProtectionKeychain as String: true,
         ]
     }
