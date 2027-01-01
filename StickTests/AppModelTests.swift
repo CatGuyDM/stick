@@ -169,6 +169,20 @@ struct AppModelTests {
         #expect(makeModel(defaults: defaults).pinnedFolders == ["/home/testuser/runs"])
     }
 
+    @Test("A picked file Stick can't read shows as failed, without connecting, and clearing forgets it")
+    func unreadableUpload() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        let missing = URL(filePath: "/nonexistent-" + UUID().uuidString + "/notes.txt")
+        await model.upload(files: [missing], to: "/home/testuser")
+        #expect(model.uploads.count == 1)
+        #expect(model.uploads.first?.name == "notes.txt")
+        #expect(model.uploads.first?.localCopy == nil)
+        #expect(model.uploads.first?.status == .failed(message: "Stick couldn’t read this file on the phone."))
+        #expect(!model.isConnected)
+        model.clearUploads()
+        #expect(model.uploads.isEmpty)
+    }
+
     @Test("The model keeps the network watcher's latest reading")
     func networkReadings() async throws {
         let model = try makeModel(defaults: freshDefaults())

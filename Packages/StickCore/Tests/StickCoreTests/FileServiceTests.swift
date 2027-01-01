@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import NIOConcurrencyHelpers
 import StickCore
 import Testing
 
@@ -33,6 +35,16 @@ private struct FileRig: Sendable {
         )
     }
 
+    /// The bytes of the file at `name` inside the folder, or `nil` when there is none.
+    func contents(of name: String) -> Data? {
+        try? Data(contentsOf: folder.appending(path: name))
+    }
+
+    /// The names in the folder at `name`, the folder itself by default.
+    func names(in name: String = ".") throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.appending(path: name).path(percentEncoded: false))
+    }
+
     /// Stops the server and removes the folder.
     func tearDown() async {
         await server.stop()
@@ -59,6 +71,20 @@ private func makeFileRig() async throws -> FileRig {
     let profile = ConnectionProfile(host: "127.0.0.1", port: server.port, username: "testuser")
     let manager = ConnectionManager(profile: profile, vault: KeyVault(store: keyStore), hostKeys: hostKeys)
     return FileRig(server: server, service: FileService(connection: manager), folder: folder)
+}
+
+/// A local file to upload, with `bytes` in it, in a folder of its own.
+private func localFile(named name: String, bytes: Data) throws -> URL {
+    let folder = URL.temporaryDirectory.appending(path: "FileServiceTests-local-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let url = folder.appending(path: name)
+    try bytes.write(to: url)
+    return url
+}
+
+/// The SHA-256 of `bytes`, as sha256sum prints it.
+private func sha256(_ bytes: Data) -> String {
+    SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
 }
 
 @Suite("Files over SFTP")
@@ -146,5 +172,72 @@ struct FileServiceTests {
         await #expect(throws: FileError.permissionDenied(path: "locked")) {
             try await rig.service.list("locked")
         }
+    }
+
+    @Test("An upload arrives whole under its name, with the SHA-256 of its bytes and steady progress")
+    func uploadsWhole() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        let bytes = Data((0..<300_000).map { _ in UInt8.random(in: 0...255) })
+        let local = try localFile(named: "tool.py", bytes: bytes)
+        let reports = NIOLockedValueBox<[TransferProgress]>([])
+        let result = try await rig.service.upload(local, to: "~") { progress in
+            reports.withLockedValue { $0.append(progress) }
+        }
+        let home = try await rig.service.homeFolder()
+        #expect(result == UploadResult(path: home + "/tool.py", size: Int64(bytes.count), sha256: sha256(bytes)))
+        #expect(rig.contents(of: "tool.py") == bytes)
+        #expect(try rig.names() == ["tool.py"])
+        let seen = reports.withLockedValue { $0 }
+        #expect(seen.first == TransferProgress(done: 0, total: Int64(bytes.count)))
+        #expect(seen.last == TransferProgress(done: Int64(bytes.count), total: Int64(bytes.count)))
+        #expect(seen.map(\.done) == seen.map(\.done).sorted())
+        #expect(seen.count > 2)
+    }
+
+    @Test("An upload can go to another folder under another name, and an empty file uploads too")
+    func uploadsElsewhere() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        try rig.makeFolder("runs")
+        let local = try localFile(named: "draft.txt", bytes: Data())
+        let result = try await rig.service.upload(local, to: "~/runs", as: "final.txt")
+        #expect(result.path.hasSuffix("/runs/final.txt"))
+        #expect(result.size == 0)
+        #expect(result.sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        #expect(rig.contents(of: "runs/final.txt") == Data())
+        #expect(try rig.names(in: "runs") == ["final.txt"])
+    }
+
+    @Test("A file that has the name stays unless the upload replaces it")
+    func keepsUnlessReplacing() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        try rig.write("old", to: "tool.py")
+        let local = try localFile(named: "tool.py", bytes: Data("new".utf8))
+        let home = try await rig.service.homeFolder()
+        await #expect(throws: FileError.alreadyExists(path: home + "/tool.py")) {
+            try await rig.service.upload(local, to: ".")
+        }
+        #expect(rig.contents(of: "tool.py") == Data("old".utf8))
+        let result = try await rig.service.upload(local, to: ".", replacing: true)
+        #expect(result.sha256 == sha256(Data("new".utf8)))
+        #expect(rig.contents(of: "tool.py") == Data("new".utf8))
+        #expect(try rig.names() == ["tool.py"])
+    }
+
+    @Test("An upload to a missing folder or a file is refused before any bytes go")
+    func refusesBadFolders() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        try rig.write("abc", to: "a.txt")
+        let local = try localFile(named: "tool.py", bytes: Data("print(1)".utf8))
+        await #expect(throws: FileError.notFound(path: "missing")) {
+            try await rig.service.upload(local, to: "missing")
+        }
+        await #expect(throws: FileError.notAFolder(path: "a.txt")) {
+            try await rig.service.upload(local, to: "a.txt")
+        }
+        #expect(try rig.names() == ["a.txt"])
     }
 }

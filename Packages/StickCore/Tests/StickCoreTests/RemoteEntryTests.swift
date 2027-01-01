@@ -64,6 +64,7 @@ struct RemoteEntryTests {
             .notFound(path: path),
             .permissionDenied(path: path),
             .notAFolder(path: path),
+            .alreadyExists(path: path),
             .failed(path: path, detail: "Failure"),
             .failed(path: path, detail: "Disk quota exceeded."),
         ]

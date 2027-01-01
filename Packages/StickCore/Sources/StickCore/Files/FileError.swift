@@ -9,6 +9,8 @@ public enum FileError: Error, Equatable, Sendable {
     case permissionDenied(path: String)
     /// The path is a file, where a folder was needed.
     case notAFolder(path: String)
+    /// Something already has the name a new file was to take.
+    case alreadyExists(path: String)
     /// The server refused for another reason, given in its own words.
     case failed(path: String, detail: String)
 
@@ -21,6 +23,8 @@ public enum FileError: Error, Equatable, Sendable {
             "Your account doesn’t have permission for \(path)."
         case .notAFolder(let path):
             "\(path) is a file, not a folder."
+        case .alreadyExists(let path):
+            "\(path) already exists on the cluster."
         case .failed(let path, let detail):
             "The cluster reported a problem with \(path): \(detail.hasSuffix(".") ? String(detail.dropLast()) : detail)."
         }

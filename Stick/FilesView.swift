@@ -2,6 +2,7 @@ import Foundation
 import StickCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// The Files screen: the home folder, pinned folders and any folder by path, on the host
 /// files move through.
@@ -70,8 +71,8 @@ struct FilesView: View {
     }
 }
 
-/// One folder on the files host: its entries, newest first or by name. Folders open,
-/// and every path can be copied.
+/// One folder on the files host: its entries, newest first or by name, and files
+/// uploaded into it. Folders open, and every path can be copied.
 struct FolderView: View {
     /// The folder as asked for: an absolute path, one inside the home folder, or `~`.
     let path: String
@@ -83,6 +84,7 @@ struct FolderView: View {
     @State private var loading = false
     @State private var problem: String?
     @State private var prompt: HostKeyPrompt?
+    @State private var pickingFiles = false
 
     var body: some View {
         List {
@@ -93,26 +95,8 @@ struct FolderView: View {
                 }
             }
             if let folder {
-                let entries = folder.sortedEntries(by: newestFirst ? .newestFirst : .name, includingHidden: showHidden)
-                Section {
-                    ForEach(entries) { entry in
-                        if entry.kind == .folder {
-                            NavigationLink {
-                                FolderView(path: entry.path)
-                            } label: {
-                                RemoteEntryRow(entry: entry)
-                            }
-                            .contextMenu { copyPathButton(entry.path) }
-                        } else {
-                            RemoteEntryRow(entry: entry)
-                                .contextMenu { copyPathButton(entry.path) }
-                        }
-                    }
-                } footer: {
-                    if entries.isEmpty {
-                        Text(folder.entries.isEmpty ? "This folder is empty." : "Only hidden files are here.")
-                    }
-                }
+                uploadsSection(in: folder)
+                entriesSection(of: folder)
             }
         }
         .overlay {
@@ -123,6 +107,12 @@ struct FolderView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Upload", systemImage: "square.and.arrow.up") {
+                    pickingFiles = true
+                }
+                .disabled(folder == nil)
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Picker("Sort", selection: $newestFirst) {
@@ -153,11 +143,67 @@ struct FolderView: View {
                 await load()
             }
         }
+        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result, let target = folder?.path, !urls.isEmpty else { return }
+            Task {
+                await model.upload(files: urls, to: target)
+                await load()
+            }
+        }
         .sheet(item: $prompt) { prompt in
             HostKeySheet(prompt: prompt, trustTitle: "Trust and Open Folder") {
                 Task { await trustAndLoad(prompt) }
             } forget: {
                 Task { await forgetKeyAndLoad() }
+            }
+        }
+    }
+
+    /// The files uploaded into this folder since Stick started, until cleared.
+    @ViewBuilder
+    private func uploadsSection(in folder: RemoteFolder) -> some View {
+        let uploads = model.uploads.filter { $0.folder == folder.path }
+        if !uploads.isEmpty {
+            Section {
+                ForEach(uploads) { item in
+                    UploadRow(item: item) {
+                        await load()
+                    }
+                }
+            } header: {
+                Text("Uploads")
+            } footer: {
+                if uploads.contains(where: { !$0.isSending }) {
+                    Button("Clear Finished Uploads") {
+                        model.clearUploads()
+                    }
+                    .font(.footnote)
+                }
+            }
+        }
+    }
+
+    /// The folder's entries in the chosen order. Folders open; every path can be copied.
+    @ViewBuilder
+    private func entriesSection(of folder: RemoteFolder) -> some View {
+        let entries = folder.sortedEntries(by: newestFirst ? .newestFirst : .name, includingHidden: showHidden)
+        Section {
+            ForEach(entries) { entry in
+                if entry.kind == .folder {
+                    NavigationLink {
+                        FolderView(path: entry.path)
+                    } label: {
+                        RemoteEntryRow(entry: entry)
+                    }
+                    .contextMenu { copyPathButton(entry.path) }
+                } else {
+                    RemoteEntryRow(entry: entry)
+                        .contextMenu { copyPathButton(entry.path) }
+                }
+            }
+        } footer: {
+            if entries.isEmpty {
+                Text(folder.entries.isEmpty ? "This folder is empty." : "Only hidden files are here.")
             }
         }
     }
@@ -199,7 +245,7 @@ struct FolderView: View {
                 problem = error.message
             }
         } catch {
-            problem = Self.message(for: error)
+            problem = AppModel.message(for: error)
         }
     }
 
@@ -209,7 +255,7 @@ struct FolderView: View {
         do {
             try await model.trust(key, host: host, port: port)
         } catch {
-            problem = Self.message(for: error)
+            problem = AppModel.message(for: error)
             return
         }
         await load()
@@ -221,25 +267,67 @@ struct FolderView: View {
         do {
             try await model.forgetFilesHostKey()
         } catch {
-            problem = Self.message(for: error)
+            problem = AppModel.message(for: error)
             return
         }
         await load()
     }
+}
 
-    /// Plain words for what went wrong.
-    private static func message(for error: any Error) -> String {
-        switch error {
-        case let error as FileError:
-            error.message
-        case let error as ConnectionError:
-            error.message
-        case let error as HostKeyError:
-            error.message
-        case let error as KeyStoreError:
-            error.message
-        default:
-            error.localizedDescription
+/// One upload: a bar while it goes, the SHA-256 once it has arrived, or what stopped it.
+struct UploadRow: View {
+    @Environment(AppModel.self) private var model
+    let item: UploadItem
+    /// Lists the folder again, once a replaced or retried upload ends.
+    let reload: () async -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(item.name)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            switch item.status {
+            case .sending(let fraction):
+                ProgressView(value: fraction)
+            case .finished(let result):
+                Text(result.size.formatted(.byteCount(style: .file)) + " sent · SHA-256")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(result.sha256)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Button("Copy SHA-256", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = result.sha256
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+            case .exists:
+                Text("This folder already has a file with this name.")
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+                Button("Replace It") {
+                    Task {
+                        await model.replace(item)
+                        await reload()
+                    }
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+            case .failed(let message):
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+                if item.localCopy != nil {
+                    Button("Try Again") {
+                        Task {
+                            await model.retry(item)
+                            await reload()
+                        }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                }
+            }
         }
     }
 }

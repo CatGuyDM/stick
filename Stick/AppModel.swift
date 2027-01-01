@@ -72,6 +72,9 @@ final class AppModel {
     /// order they were pinned.
     private(set) var pinnedFolders: [String]
 
+    /// Files picked for uploading since Stick started, oldest first, until cleared.
+    private(set) var uploads: [UploadItem] = []
+
     init(
         store: any KeyStore = KeychainKeyStore(),
         hostKeys: HostKeyStore = HostKeyStore(),
@@ -204,6 +207,122 @@ final class AppModel {
     func unpin(folder path: String) {
         pinnedFolders.removeAll { $0 == path }
         defaults.set(pinnedFolders, forKey: Self.pinnedFoldersKey)
+    }
+
+    /// Copies picked files into Stick's temporary folder, where they stay readable, then
+    /// uploads them one after another into `folder`, an absolute path on the files host.
+    func upload(files urls: [URL], to folder: String) async {
+        var picked: [UUID] = []
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let copy = try Self.copyForUpload(url)
+                let item = UploadItem(name: url.lastPathComponent, folder: folder, localCopy: copy, status: .sending(fraction: 0))
+                uploads.append(item)
+                picked.append(item.id)
+            } catch {
+                uploads.append(UploadItem(
+                    name: url.lastPathComponent,
+                    folder: folder,
+                    localCopy: nil,
+                    status: .failed(message: "Stick couldn’t read this file on the phone.")
+                ))
+            }
+        }
+        for id in picked {
+            await send(id, replacing: false)
+        }
+    }
+
+    /// Uploads a file again, replacing the one that has its name on the cluster.
+    func replace(_ item: UploadItem) async {
+        await send(item.id, replacing: true)
+    }
+
+    /// Tries a stopped upload again.
+    func retry(_ item: UploadItem) async {
+        await send(item.id, replacing: false)
+    }
+
+    /// Forgets the uploads that aren't sending, and deletes Stick's copies of their files.
+    func clearUploads() {
+        for item in uploads where !item.isSending {
+            Self.deleteCopy(of: item)
+        }
+        uploads.removeAll { !$0.isSending }
+    }
+
+    /// Sends one picked file, keeping its status up to date as it goes.
+    private func send(_ id: UUID, replacing: Bool) async {
+        guard let item = uploads.first(where: { $0.id == id }), let copy = item.localCopy else { return }
+        setStatus(.sending(fraction: 0), of: id)
+        do {
+            let service = FileService(connection: files)
+            let result = try await service.upload(copy, to: item.folder, as: item.name, replacing: replacing) { progress in
+                Task { @MainActor in
+                    self.showProgress(progress.fraction, of: id)
+                }
+            }
+            setStatus(.finished(result), of: id)
+            Self.deleteCopy(of: item)
+        } catch FileError.alreadyExists {
+            setStatus(.exists, of: id)
+        } catch {
+            setStatus(.failed(message: Self.message(for: error)), of: id)
+        }
+        await refresh()
+    }
+
+    private func setStatus(_ status: UploadItem.Status, of id: UUID) {
+        guard let index = uploads.firstIndex(where: { $0.id == id }) else { return }
+        uploads[index].status = status
+    }
+
+    /// Moves a sending upload's bar on; a late report never undoes its ending.
+    private func showProgress(_ fraction: Double, of id: UUID) {
+        guard let index = uploads.firstIndex(where: { $0.id == id }), uploads[index].isSending else { return }
+        uploads[index].status = .sending(fraction: fraction)
+    }
+
+    /// A copy of a picked file, in a new folder inside Stick's temporary folder.
+    private static func copyForUpload(_ url: URL) throws -> URL {
+        let folder = URL.temporaryDirectory.appending(path: "Uploads").appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let copy = folder.appending(path: url.lastPathComponent)
+        do {
+            try FileManager.default.copyItem(at: url, to: copy)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+        return copy
+    }
+
+    /// Deletes the folder that holds Stick's copy of an upload's file.
+    private static func deleteCopy(of item: UploadItem) {
+        guard let copy = item.localCopy else { return }
+        try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
+    }
+
+    /// Plain words for an error from Stick's core, for the screen.
+    static func message(for error: any Error) -> String {
+        switch error {
+        case let error as FileError:
+            error.message
+        case let error as ConnectionError:
+            error.message
+        case let error as HostKeyError:
+            error.message
+        case let error as KeyStoreError:
+            error.message
+        default:
+            error.localizedDescription
+        }
     }
 
     /// Runs the pasted block, then saves the run to the history.
