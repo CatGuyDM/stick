@@ -16,17 +16,29 @@ let package = Package(
     dependencies: [
         // Pinned exactly: Citadel is pre-1.0, and its SSH layer comes from a fork (see SECURITY.md).
         .package(url: "https://github.com/orlandos-nl/Citadel.git", exact: "0.12.1"),
+        // Citadel's own SSH and networking layers, named here because StickCore uses their
+        // types directly: the host key check and the tests' SSH server. Same versions.
+        .package(url: "https://github.com/Wellz26/swift-nio-ssh.git", exact: "0.3.8"),
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
     ],
     targets: [
         .target(
             name: "StickCore",
             dependencies: [
                 .product(name: "Citadel", package: "Citadel"),
+                .product(name: "NIOSSH", package: "swift-nio-ssh"),
+                .product(name: "NIOCore", package: "swift-nio"),
             ]
         ),
         .testTarget(
             name: "StickCoreTests",
-            dependencies: ["StickCore"],
+            dependencies: [
+                "StickCore",
+                .product(name: "NIOSSH", package: "swift-nio-ssh"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOConcurrencyHelpers", package: "swift-nio"),
+            ],
             resources: [.copy("Fixtures")]
         ),
     ]
