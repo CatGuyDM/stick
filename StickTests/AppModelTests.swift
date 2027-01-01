@@ -95,4 +95,18 @@ struct AppModelTests {
         try await model.forgetHostKey()
         #expect(model.pinnedHostKey == nil)
     }
+
+    @Test("The model keeps the network watcher's latest reading")
+    func networkReadings() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        #expect(model.network == nil)
+        let wifi = NetworkState(isUsable: true, interface: "en0", kind: .wifi)
+        let offline = NetworkState(isUsable: false, interface: nil)
+        let (readings, continuation) = AsyncStream.makeStream(of: NetworkState.self)
+        continuation.yield(wifi)
+        continuation.yield(offline)
+        continuation.finish()
+        await model.follow(readings)
+        #expect(model.network == offline)
+    }
 }

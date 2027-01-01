@@ -38,6 +38,7 @@ struct ConnectionView: View {
                     Task { await runHostname() }
                 }
                 .disabled(running || !editedProfile.isComplete || model.keyInfo == nil)
+                LabeledContent("Network", value: model.network?.label ?? "Checking…")
                 LabeledContent("Status", value: model.isConnected ? "Connected" : "Not connected")
                 if model.isConnected {
                     Button("Disconnect") {

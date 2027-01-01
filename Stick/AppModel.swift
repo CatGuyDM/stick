@@ -38,6 +38,9 @@ final class AppModel {
     /// Whether an SSH session is open now.
     private(set) var isConnected = false
 
+    /// What the network watcher read last, or `nil` before its first reading.
+    private(set) var network: NetworkState?
+
     /// The host key pinned for the current profile's host, or `nil` before the first connection.
     private(set) var pinnedHostKey: PinnedHostKey?
 
@@ -148,20 +151,44 @@ final class AppModel {
         let monitor = NWPathMonitor()
         // Marked @Sendable so it runs on the monitor's queue, not on the main actor.
         monitor.pathUpdateHandler = { @Sendable path in
+            let interface = path.availableInterfaces.first
             continuation.yield(NetworkState(
                 isUsable: path.status == .satisfied,
-                interface: path.availableInterfaces.first?.name
+                interface: interface?.name,
+                kind: interface.map { AppModel.kind(of: $0.type) }
             ))
         }
         monitor.start(queue: DispatchQueue(label: "Stick network watcher"))
         defer { monitor.cancel() }
+        await follow(readings)
+    }
+
+    /// Keeps each network reading for the Connection screen, and closes the session
+    /// when a change ends it. Returns when the readings end.
+    func follow(_ readings: AsyncStream<NetworkState>) async {
         var previous: NetworkState?
         for await state in readings {
+            network = state
             if state.endsSessions(after: previous) {
                 await connection.disconnect()
                 await refresh()
             }
             previous = state
+        }
+    }
+
+    /// The kind of network an interface belongs to. Nonisolated, because the
+    /// watcher calls it on the monitor's queue.
+    private nonisolated static func kind(of type: NWInterface.InterfaceType) -> NetworkState.Kind {
+        switch type {
+        case .wifi:
+            .wifi
+        case .cellular:
+            .cellular
+        case .wiredEthernet:
+            .ethernet
+        default:
+            .other
         }
     }
 

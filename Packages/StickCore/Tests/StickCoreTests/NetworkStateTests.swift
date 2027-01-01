@@ -1,8 +1,8 @@
 import StickCore
 import Testing
 
-private let wifi = NetworkState(isUsable: true, interface: "en0")
-private let cellular = NetworkState(isUsable: true, interface: "pdp_ip0")
+private let wifi = NetworkState(isUsable: true, interface: "en0", kind: .wifi)
+private let cellular = NetworkState(isUsable: true, interface: "pdp_ip0", kind: .cellular)
 private let offline = NetworkState(isUsable: false, interface: nil)
 
 @Suite("Network changes")
@@ -35,5 +35,24 @@ struct NetworkStateTests {
     func changeWhileOffline() {
         let otherOffline = NetworkState(isUsable: false, interface: "en0")
         #expect(!otherOffline.endsSessions(after: offline))
+    }
+
+    @Test("The Connection screen names Wi-Fi, cellular and offline")
+    func labels() {
+        #expect(wifi.label == "Wi-Fi")
+        #expect(cellular.label == "Cellular")
+        #expect(offline.label == "Offline")
+    }
+
+    @Test("A network that can't carry traffic reads Offline, whatever its interface")
+    func unusableReadsOffline() {
+        #expect(NetworkState(isUsable: false, interface: "en0", kind: .wifi).label == "Offline")
+    }
+
+    @Test("Ethernet, a VPN tunnel and an unnamed interface get a name too")
+    func otherLabels() {
+        #expect(NetworkState(isUsable: true, interface: "en2", kind: .ethernet).label == "Ethernet")
+        #expect(NetworkState(isUsable: true, interface: "utun3", kind: .other).label == "Other")
+        #expect(NetworkState(isUsable: true, interface: nil).label == "Other")
     }
 }
