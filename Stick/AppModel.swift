@@ -32,6 +32,8 @@ final class AppModel {
     let hostKeys: HostKeyStore
     let history: HistoryStore
     private let defaults: UserDefaults
+    /// Where files shared from other apps wait, or `nil` without the App Group.
+    private let sharedInbox: SharedInbox?
 
     /// The saved key's public details, or `nil` before a key is imported.
     private(set) var keyInfo: StoredKeyInfo?
@@ -75,11 +77,15 @@ final class AppModel {
     /// Files picked for uploading since Stick started, oldest first, until cleared.
     private(set) var uploads: [UploadItem] = []
 
+    /// Files shared to Stick from other apps, waiting to be uploaded, oldest first.
+    private(set) var sharedFiles: [URL] = []
+
     init(
         store: any KeyStore = KeychainKeyStore(),
         hostKeys: HostKeyStore = HostKeyStore(),
         history: HistoryStore = HistoryStore(),
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        sharedInbox: SharedInbox? = SharedInbox.inAppGroup()
     ) {
         let vault = KeyVault(store: store)
         let saved = defaults.data(forKey: Self.profileKey)
@@ -90,11 +96,13 @@ final class AppModel {
         self.hostKeys = hostKeys
         self.history = history
         self.defaults = defaults
+        self.sharedInbox = sharedInbox
         self.profile = profile
         pinnedFolders = defaults.stringArray(forKey: Self.pinnedFoldersKey) ?? []
         let connection = ConnectionManager(profile: profile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
         self.connection = connection
         files = Self.filesConnection(for: profile, sharing: connection, vault: vault, hostKeys: hostKeys)
+        sharedFiles = sharedInbox?.files() ?? []
     }
 
     /// The connection files move over: a new one for a separate files host, or
@@ -109,9 +117,10 @@ final class AppModel {
         return ConnectionManager(profile: profile.filesProfile, vault: vault, hostKeys: hostKeys, unlockReason: unlockReason)
     }
 
-    /// Reads the saved key's details, the connection's state and the pinned host keys
-    /// again, without Face ID.
+    /// Reads the saved key's details, the connection's state, the pinned host keys and
+    /// the files shared to Stick again, without Face ID.
     func refresh() async {
+        sharedFiles = sharedInbox?.files() ?? []
         keyInfo = try? await store.info(name: KeyVault.defaultName)
         isUnlocked = await vault.isUnlocked
         isConnected = await connection.isConnected
@@ -212,8 +221,51 @@ final class AppModel {
     /// Copies picked files into Stick's temporary folder, where they stay readable, then
     /// uploads them one after another into `folder`, an absolute path on the files host.
     func upload(files urls: [URL], to folder: String) async {
-        var picked: [UUID] = []
-        for url in urls {
+        for id in queue(urls, to: folder).compactMap({ $0 }) {
+            await send(id, replacing: false)
+        }
+    }
+
+    /// Reads the files shared to Stick again, as when Stick comes back from the share sheet.
+    func loadSharedFiles() {
+        sharedFiles = sharedInbox?.files() ?? []
+    }
+
+    /// Deletes a shared file without uploading it.
+    func discardShared(_ file: URL) {
+        sharedInbox?.remove(file)
+        loadSharedFiles()
+    }
+
+    /// Starts uploading every shared file into `folder`, `~` or an absolute path, and
+    /// takes them out of the inbox once Stick has its own copies. Returns the folder as an
+    /// absolute path, which the uploads are listed under.
+    func uploadShared(to folder: String) async throws -> String {
+        let target: String
+        if folder == "~" {
+            target = try await FileService(connection: files).homeFolder()
+        } else {
+            target = folder
+        }
+        let waiting = sharedFiles
+        let queued = queue(waiting, to: target)
+        for (file, id) in zip(waiting, queued) where id != nil {
+            sharedInbox?.remove(file)
+        }
+        loadSharedFiles()
+        Task {
+            for id in queued.compactMap({ $0 }) {
+                await self.send(id, replacing: false)
+            }
+        }
+        return target
+    }
+
+    /// Copies files into Stick's temporary folder, where they stay readable, and lists them
+    /// as uploads into `folder`. Returns each file's upload in order, or `nil` for a file
+    /// that couldn't be read.
+    private func queue(_ urls: [URL], to folder: String) -> [UUID?] {
+        urls.map { url -> UUID? in
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
                 if scoped {
@@ -224,7 +276,7 @@ final class AppModel {
                 let copy = try Self.copyForUpload(url)
                 let item = UploadItem(name: url.lastPathComponent, folder: folder, localCopy: copy, status: .sending(fraction: 0))
                 uploads.append(item)
-                picked.append(item.id)
+                return item.id
             } catch {
                 uploads.append(UploadItem(
                     name: url.lastPathComponent,
@@ -232,10 +284,8 @@ final class AppModel {
                     localCopy: nil,
                     status: .failed(message: "Stick couldn’t read this file on the phone.")
                 ))
+                return nil
             }
-        }
-        for id in picked {
-            await send(id, replacing: false)
         }
     }
 

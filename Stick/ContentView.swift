@@ -1,14 +1,23 @@
 import StickCore
 import SwiftUI
 
-/// The home screen: running a block, files on the cluster, the SSH key and the cluster
-/// connection.
+/// The home screen: files shared to Stick, running a block, files on the cluster, the SSH
+/// key and the cluster connection.
 struct ContentView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         NavigationStack {
             List {
+                if !model.sharedFiles.isEmpty {
+                    Section {
+                        NavigationLink {
+                            SharedFilesView()
+                        } label: {
+                            LabeledContent("Shared to Stick", value: "\(model.sharedFiles.count)")
+                        }
+                    }
+                }
                 Section {
                     NavigationLink {
                         RunView()

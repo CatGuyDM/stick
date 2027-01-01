@@ -19,14 +19,32 @@ private func freshDefaults() throws -> UserDefaults {
     try #require(UserDefaults(suiteName: "AppModelTests-" + UUID().uuidString))
 }
 
-/// A model over memory and throwaway files: never the app's own Keychain, settings or
-/// saved host keys.
+/// A model over memory and throwaway files: never the app's own Keychain, settings,
+/// saved host keys or shared inbox.
 @MainActor
-private func makeModel(store: InMemoryKeyStore = InMemoryKeyStore(), defaults: UserDefaults) -> AppModel {
+private func makeModel(
+    store: InMemoryKeyStore = InMemoryKeyStore(),
+    defaults: UserDefaults,
+    inbox: SharedInbox = scratchInbox()
+) -> AppModel {
     let hostKeys = HostKeyStore(fileURL: URL.temporaryDirectory
         .appending(path: "AppModelTests-" + UUID().uuidString)
         .appending(path: "known_hosts.json"))
-    return AppModel(store: store, hostKeys: hostKeys, defaults: defaults)
+    return AppModel(store: store, hostKeys: hostKeys, defaults: defaults, sharedInbox: inbox)
+}
+
+/// An empty inbox of its own, for one test.
+private func scratchInbox() -> SharedInbox {
+    SharedInbox(folder: URL.temporaryDirectory.appending(path: "AppModelTests-inbox-" + UUID().uuidString))
+}
+
+/// A file outside the inbox, as another app would share it.
+private func sharedFile(named name: String) throws -> URL {
+    let folder = URL.temporaryDirectory.appending(path: "AppModelTests-shared-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appending(path: name)
+    try Data("print(1)".utf8).write(to: file)
+    return file
 }
 
 @MainActor
@@ -198,6 +216,32 @@ struct AppModelTests {
         #expect(!FileManager.default.fileExists(atPath: made.path(percentEncoded: false)))
         #expect(FileManager.default.fileExists(atPath: other.path(percentEncoded: false)))
         try? FileManager.default.removeItem(at: base)
+    }
+
+    @Test("Files shared to Stick show up, and deleting one takes it out of the inbox")
+    func sharedFiles() async throws {
+        let inbox = scratchInbox()
+        try inbox.save(copyOf: sharedFile(named: "tool.py"))
+        let model = try makeModel(defaults: freshDefaults(), inbox: inbox)
+        #expect(model.sharedFiles.map(\.lastPathComponent) == ["tool.py"])
+        let file = try #require(model.sharedFiles.first)
+        model.discardShared(file)
+        #expect(model.sharedFiles.isEmpty)
+        #expect(inbox.files().isEmpty)
+    }
+
+    @Test("Uploading shared files to a folder lists them as uploads there and empties the inbox")
+    func uploadShared() async throws {
+        let inbox = scratchInbox()
+        try inbox.save(copyOf: sharedFile(named: "tool.py"))
+        try inbox.save(copyOf: sharedFile(named: "loss.png"))
+        let model = try makeModel(defaults: freshDefaults(), inbox: inbox)
+        let folder = try await model.uploadShared(to: "/home/testuser/runs")
+        #expect(folder == "/home/testuser/runs")
+        #expect(model.sharedFiles.isEmpty)
+        #expect(inbox.files().isEmpty)
+        #expect(Set(model.uploads.map(\.name)) == ["tool.py", "loss.png"])
+        #expect(model.uploads.allSatisfy { $0.folder == "/home/testuser/runs" && $0.localCopy != nil })
     }
 
     @Test("The model keeps the network watcher's latest reading")
