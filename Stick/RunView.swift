@@ -4,8 +4,14 @@ import UIKit
 
 /// Paste a block, run it on the cluster, watch what it prints, stop it, copy the output.
 struct RunView: View {
+    /// Which copy button was tapped last, to label it Copied.
+    private enum Copied {
+        case output
+        case report
+    }
+
     @Environment(AppModel.self) private var model
-    @State private var copied = false
+    @State private var copied: Copied?
 
     var body: some View {
         let model = self.model
@@ -76,30 +82,55 @@ struct RunView: View {
 
             GroupBox {
                 ScrollView {
-                    Text(run.output)
+                    Text(Self.styled(run.output))
                         .font(.caption.monospaced())
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
                 .defaultScrollAnchor(.bottom)
             } label: {
-                HStack {
-                    Text("Output")
-                    Spacer()
-                    Button(copied ? "Copied" : "Copy Output") {
-                        UIPasteboard.general.string = run.output
-                        copied = true
-                    }
-                    .disabled(run.output.isEmpty)
-                }
+                Text("Output")
             }
+
+            HStack {
+                Button(copied == .output ? "Copied" : "Copy Output") {
+                    UIPasteboard.general.string = run.output
+                    copied = .output
+                }
+                .disabled(run.output.isEmpty)
+                Button(copied == .report ? "Copied" : "Copy with Status") {
+                    UIPasteboard.general.string = run.report
+                    copied = .report
+                }
+                .disabled(run.report == nil)
+            }
+            .buttonStyle(.bordered)
         }
         .padding()
         .navigationTitle("Run")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: run.output) {
-            copied = false
+            copied = nil
         }
+    }
+
+    /// The output with each line that starts with `STOP:` in bold red: a block's way of
+    /// saying it refused to go on.
+    static func styled(_ output: String) -> AttributedString {
+        var styled = AttributedString()
+        var rest = output[...]
+        while !rest.isEmpty {
+            let lineEnd = rest.firstIndex(of: "\n").map { rest.index(after: $0) } ?? rest.endIndex
+            let line = rest[..<lineEnd]
+            var piece = AttributedString(String(line))
+            if line.hasPrefix("STOP:") {
+                piece.foregroundColor = .red
+                piece.inlinePresentationIntent = .stronglyEmphasized
+            }
+            styled += piece
+            rest = rest[lineEnd...]
+        }
+        return styled
     }
 
     /// What the run is doing, or how it ended, and what Stop did.

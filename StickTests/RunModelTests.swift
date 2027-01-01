@@ -1,5 +1,6 @@
 import Foundation
 import StickCore
+import SwiftUI
 import Testing
 @testable import Stick
 
@@ -92,6 +93,41 @@ struct RunModelTests {
         run.fixLineEndings()
         #expect(run.block == "echo a\necho b\n")
         #expect(run.issues.isEmpty)
+    }
+
+    @Test("The report gives the ending and the time, then the output in a code block")
+    func report() throws {
+        let endedAt = Date(timeIntervalSince1970: 1_798_774_865)
+        let timeZone = try #require(TimeZone(secondsFromGMT: -5 * 3600))
+        let report = RunModel.report(output: "a\nb", ending: "Exit status 0", endedAt: endedAt, timeZone: timeZone)
+        #expect(report == "Exit status 0, ended 2026-12-31 22:41:05 -05:00\n```\na\nb\n```\n")
+    }
+
+    @Test("The report's fence outgrows any backticks in the output")
+    func reportFence() throws {
+        let timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let report = RunModel.report(output: "```\ncode\n```\n", ending: "Exit status 1", endedAt: .now, timeZone: timeZone)
+        #expect(report.hasSuffix("\n````\n```\ncode\n```\n````\n"))
+    }
+
+    @Test("A run has a report once it ends, and not before")
+    func reportWhenEnded() async {
+        let run = RunModel()
+        run.setBlock("exit 2")
+        #expect(run.report == nil)
+        await run.follow(events([.output(Array("out\n".utf8)), .finished(exitStatus: 2)]))
+        #expect(run.report?.hasPrefix("Exit status 2, ended ") == true)
+        #expect(run.report?.contains("\n```\nout\n```\n") == true)
+    }
+
+    @Test("Lines that start with STOP: are picked out, and the text stays as it was")
+    func stopLines() {
+        let output = "installed: /home/testuser/repo/tools/tool.py\nSTOP: tool.py (this version) is not in ~\n"
+        let styled = RunView.styled(output)
+        #expect(String(styled.characters) == output)
+        let red = styled.runs.filter { $0.foregroundColor == .red }
+        #expect(red.count == 1)
+        #expect(red.first.map { String(styled[$0.range].characters) } == "STOP: tool.py (this version) is not in ~\n")
     }
 
     @Test("The bytes of a character still arriving are held back, and whole ones aren't")

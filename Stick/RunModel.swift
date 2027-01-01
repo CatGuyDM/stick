@@ -34,6 +34,8 @@ final class RunModel {
     private(set) var processGroup: Int?
     /// What the last Stop did, for the screen.
     private(set) var stopNote: String?
+    /// When the run ended, once it has.
+    private(set) var endedAt: Date?
 
     /// The bytes of a character whose last bytes haven't arrived yet.
     private var partialCharacter: [UInt8] = []
@@ -41,6 +43,22 @@ final class RunModel {
     /// Whether a run is under way, so no other can start.
     var isActive: Bool {
         phase == .running || phase == .stopping
+    }
+
+    /// The output ready to paste into a chat: a line saying how the block ended and
+    /// when, then the output in a Markdown code block. `nil` until the run has ended.
+    var report: String? {
+        guard let endedAt else { return nil }
+        let ending: String
+        switch phase {
+        case .finished(let exitStatus):
+            ending = "Exit status \(exitStatus)"
+        case .endedWithoutStatus:
+            ending = "No exit status, so the output may be incomplete"
+        default:
+            return nil
+        }
+        return Self.report(output: output, ending: ending, endedAt: endedAt, timeZone: .current)
     }
 
     /// What in the block could change what runs, for the Run screen to warn about.
@@ -90,14 +108,17 @@ final class RunModel {
                 append(bytes)
             case .finished(let exitStatus):
                 flushPartialCharacter()
+                endedAt = .now
                 phase = .finished(exitStatus: exitStatus)
             case .endedWithoutStatus(let reason):
                 flushPartialCharacter()
+                endedAt = .now
                 phase = .endedWithoutStatus(reason: reason?.message)
             }
         }
         if isActive {
             flushPartialCharacter()
+            endedAt = .now
             phase = .endedWithoutStatus(reason: nil)
         }
     }
@@ -129,7 +150,21 @@ final class RunModel {
         output = ""
         processGroup = nil
         stopNote = nil
+        endedAt = nil
         partialCharacter = []
+    }
+
+    /// `output` in a Markdown code block, after a line with `ending` and the time. The
+    /// fence is longer than any run of backticks in the output, so none can close it early.
+    static func report(output: String, ending: String, endedAt: Date, timeZone: TimeZone) -> String {
+        let longestBackticks = output.split(omittingEmptySubsequences: true) { $0 != "`" }.map(\.count).max() ?? 0
+        let fence = String(repeating: "`", count: max(3, longestBackticks + 1))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss xxx"
+        let body = output.isEmpty || output.hasSuffix("\n") ? output : output + "\n"
+        return "\(ending), ended \(formatter.string(from: endedAt))\n\(fence)\n\(body)\(fence)\n"
     }
 
     /// Adds printed bytes to the output, holding back the start of a character whose
