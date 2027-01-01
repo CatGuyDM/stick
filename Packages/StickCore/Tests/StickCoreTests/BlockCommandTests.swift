@@ -26,33 +26,48 @@ private func encodedPart(of command: String) throws -> String {
 struct BlockCommandTests {
     @Test("The block arrives byte for byte")
     func roundTrip() throws {
-        let command = try BlockCommand.command(for: heredocBlock)
+        let command = try BlockCommand.command(for: heredocBlock, token: RunToken())
         let encoded = try encodedPart(of: command)
         let data = try #require(Data(base64Encoded: encoded))
         #expect(String(decoding: data, as: UTF8.self) == heredocBlock)
     }
 
-    @Test("Around the base64, the command is the same for every block")
+    @Test("Around the base64 and the token, the command is the same for every block")
     func fixedWrapper() throws {
-        let command = try BlockCommand.command(for: heredocBlock)
+        let token = RunToken()
+        let command = try BlockCommand.command(for: heredocBlock, token: token)
         let encoded = try encodedPart(of: command)
-        let wrapper = command.replacingOccurrences(of: encoded, with: "BASE64")
-        #expect(wrapper == "bash -c 'S=$(printf %s BASE64 | base64 -d) && exec bash -l -c \"$S\" < /dev/null'")
+        let wrapper = command
+            .replacingOccurrences(of: encoded, with: "BASE64")
+            .replacingOccurrences(of: token.text, with: "TOKEN")
+        #expect(wrapper == """
+            bash -c 'S=$(printf %s BASE64 | base64 -d) || exit; \
+            printf "%s pgid %s\\n" TOKEN "$(ps -o pgid= -p $$)" >&2; bash -l -c "$S" < /dev/null; \
+            s=$?; printf "%s exit %s\\n" TOKEN "$s" >&2; exit $s'
+            """)
+    }
+
+    @Test("A token is 16 lowercase hex digits, new for each run")
+    func tokens() {
+        let token = RunToken()
+        #expect(token.text.count == 16)
+        #expect(token.text.allSatisfy { "0123456789abcdef".contains($0) })
+        #expect(RunToken() != token)
     }
 
     @Test("An empty or blank block is refused")
     func emptyRefused() {
-        #expect(throws: BlockError.empty) { try BlockCommand.command(for: "") }
-        #expect(throws: BlockError.empty) { try BlockCommand.command(for: " \n\t\n") }
+        #expect(throws: BlockError.empty) { try BlockCommand.command(for: "", token: RunToken()) }
+        #expect(throws: BlockError.empty) { try BlockCommand.command(for: " \n\t\n", token: RunToken()) }
     }
 
     @Test("A block at the size limit is sent, and its command fits in one Linux argument")
     func sizeLimit() throws {
         let largest = String(repeating: "a", count: BlockCommand.maximumSize)
-        let command = try BlockCommand.command(for: largest)
+        let command = try BlockCommand.command(for: largest, token: RunToken())
         #expect(command.utf8.count < 131_072)
         #expect(throws: BlockError.tooLarge(size: BlockCommand.maximumSize + 1)) {
-            try BlockCommand.command(for: largest + "a")
+            try BlockCommand.command(for: largest + "a", token: RunToken())
         }
     }
 
@@ -60,7 +75,7 @@ struct BlockCommandTests {
     func bytesNotCharacters() {
         let accents = String(repeating: "é", count: BlockCommand.maximumSize / 2 + 1)
         #expect(throws: BlockError.tooLarge(size: BlockCommand.maximumSize + 2)) {
-            try BlockCommand.command(for: accents)
+            try BlockCommand.command(for: accents, token: RunToken())
         }
     }
 
@@ -75,41 +90,69 @@ struct BlockCommandTests {
     }
 
     #if os(macOS)
-    @Test("On a real shell, the block runs as pasted, with empty input and its own exit status")
+    @Test("On a real shell, the block runs as pasted, with empty input, and reports its exit status")
     func runsOnRealShell() throws {
+        let token = RunToken()
         let block = """
             \(heredocBlock)
             cat
             echo "input was empty"
             exit 3
             """
-        let home = URL.temporaryDirectory.appending(path: "BlockCommandTests-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: home) }
+        let command = try BlockCommand.command(for: block, token: token)
+        let result = try runOnShell(command)
+        var markers = RunMarkers(token: token)
+        _ = markers.filter(result.errors)
+        _ = markers.finish()
 
-        // /bin/sh stands in for the account's login shell, which runs what the server receives.
-        // An empty home folder keeps the Mac's own startup files out of the test.
-        let command = try BlockCommand.command(for: block)
-        let process = Process()
-        process.executableURL = URL(filePath: "/bin/sh")
-        process.arguments = ["-c", command]
-        process.environment = ["HOME": home.path(percentEncoded: false), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        #expect(result.output == trickyLine + "\ninput was empty\n")
+        #expect(markers.exitStatus == 3)
+        #expect(markers.processGroup != nil)
+        #expect(result.status == 3)
+    }
 
-        // If the block could read its input, `cat` would print this line.
-        let input = Pipe()
-        try input.fileHandleForWriting.write(contentsOf: Data("SHOULD-NOT-BE-READ\n".utf8))
-        try input.fileHandleForWriting.close()
-        let output = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+    @Test("On a real shell, a block whose own shell is killed reports 137 instead of looking finished")
+    func killedShell() throws {
+        let token = RunToken()
+        let command = try BlockCommand.command(for: "echo started\nkill -KILL $$\necho never", token: token)
+        let result = try runOnShell(command)
+        var markers = RunMarkers(token: token)
+        _ = markers.filter(result.errors)
 
-        try process.run()
-        let printed = try output.fileHandleForReading.readToEnd() ?? Data()
-        process.waitUntilExit()
-
-        #expect(String(decoding: printed, as: UTF8.self) == trickyLine + "\ninput was empty\n")
-        #expect(process.terminationStatus == 3)
+        #expect(result.output == "started\n")
+        #expect(markers.exitStatus == 137)
     }
     #endif
 }
+
+#if os(macOS)
+/// Runs `command` with /bin/sh, the way an account's login shell runs what the server
+/// receives. An empty home folder keeps the Mac's own startup files out of it.
+///
+/// Its standard input holds a line that a block able to read its input would print.
+private func runOnShell(_ command: String) throws -> (output: String, errors: [UInt8], status: Int32) {
+    let home = URL.temporaryDirectory.appending(path: "BlockCommandTests-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    let process = Process()
+    process.executableURL = URL(filePath: "/bin/sh")
+    process.arguments = ["-c", command]
+    process.environment = ["HOME": home.path(percentEncoded: false), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+
+    let input = Pipe()
+    try input.fileHandleForWriting.write(contentsOf: Data("SHOULD-NOT-BE-READ\n".utf8))
+    try input.fileHandleForWriting.close()
+    let output = Pipe()
+    let errors = Pipe()
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = errors
+
+    try process.run()
+    let printed = try output.fileHandleForReading.readToEnd() ?? Data()
+    let errorBytes = try errors.fileHandleForReading.readToEnd() ?? Data()
+    process.waitUntilExit()
+    return (String(decoding: printed, as: UTF8.self), Array(errorBytes), process.terminationStatus)
+}
+#endif

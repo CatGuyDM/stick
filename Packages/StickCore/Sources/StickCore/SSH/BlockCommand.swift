@@ -21,6 +21,18 @@ public enum BlockError: Error, Equatable, Sendable {
     }
 }
 
+/// The random tag on Stick's own lines in one run's error output.
+public struct RunToken: Hashable, Sendable {
+    /// 16 lowercase hex digits: safe in a shell command without quotes, and too random
+    /// to turn up in a block's own output.
+    public let text: String
+
+    /// A new random token.
+    public init() {
+        text = String(format: "%016llx", UInt64.random(in: .min ... .max))
+    }
+}
+
 /// The SSH command that runs a pasted block on the cluster.
 ///
 /// The block travels inside the command as base64, so every byte arrives as pasted:
@@ -29,6 +41,14 @@ public enum BlockError: Error, Equatable, Sendable {
 /// shell, `bash -l`, which reads the same startup files as a terminal on the cluster.
 /// The block's standard input is empty, so a command in it that reads input, such as
 /// `srun` or `ssh`, gets the end of input at once instead of waiting for more.
+///
+/// Around the block, the command prints two lines of its own to standard error, each
+/// starting with the run's token: the block's process group before it starts, which a
+/// Stop button can signal, and the block's exit status after it ends. `RunMarkers`
+/// reads them and takes them out of what Stick shows. When the last line never comes,
+/// the block didn't report how it ended: the connection dropped, or the command was
+/// killed first. A block whose own shell is killed still reports, as 128 plus the
+/// signal number, because a separate bash waits for it.
 public enum BlockCommand {
     /// The largest block Stick sends, in bytes of UTF-8.
     ///
@@ -37,11 +57,12 @@ public enum BlockCommand {
     /// this size leaves room to spare.
     public static let maximumSize = 90_000
 
-    /// The command that runs `block` in a login shell on the server.
+    /// The command that runs `block` in a login shell on the server, with its two
+    /// lines tagged with `token`.
     ///
     /// - Throws: `BlockError.empty` for a block with nothing to run, and
     ///   `BlockError.tooLarge` for one longer than `maximumSize`.
-    public static func command(for block: String) throws -> String {
+    public static func command(for block: String, token: RunToken) throws -> String {
         guard block.contains(where: { !$0.isWhitespace }) else {
             throw BlockError.empty
         }
@@ -50,9 +71,17 @@ public enum BlockCommand {
             throw BlockError.tooLarge(size: bytes.count)
         }
         let encoded = bytes.base64EncodedString()
-        // The login shell passes the single-quoted part to bash, whichever shell it is.
-        // If decoding fails, `&&` ends the command with base64's own error instead of
-        // running an empty script.
-        return "bash -c 'S=$(printf %s \(encoded) | base64 -d) && exec bash -l -c \"$S\" < /dev/null'"
+        let tag = token.text
+        // The login shell passes the single-quoted script to bash, whichever shell it is.
+        // If decoding fails, the script ends with base64's own error and no lines of its own.
+        let script = [
+            "S=$(printf %s \(encoded) | base64 -d) || exit",
+            "printf \"%s pgid %s\\n\" \(tag) \"$(ps -o pgid= -p $$)\" >&2",
+            "bash -l -c \"$S\" < /dev/null",
+            "s=$?",
+            "printf \"%s exit %s\\n\" \(tag) \"$s\" >&2",
+            "exit $s",
+        ].joined(separator: "; ")
+        return "bash -c '\(script)'"
     }
 }
