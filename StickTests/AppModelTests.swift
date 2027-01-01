@@ -1,3 +1,4 @@
+import Foundation
 import StickCore
 import Testing
 @testable import Stick
@@ -13,12 +14,27 @@ ZlxPY1AP/irXG+HKnkybAAAAEHRlc3R1c2VyQGV4YW1wbGUBAgMEBQ==
 -----END OPENSSH PRIVATE KEY-----
 """
 
+/// Settings of their own for one test, so tests never touch the app's.
+private func freshDefaults() throws -> UserDefaults {
+    try #require(UserDefaults(suiteName: "AppModelTests-" + UUID().uuidString))
+}
+
+/// A model over memory and throwaway files: never the app's own Keychain, settings or
+/// saved host keys.
+@MainActor
+private func makeModel(store: InMemoryKeyStore = InMemoryKeyStore(), defaults: UserDefaults) -> AppModel {
+    let hostKeys = HostKeyStore(fileURL: URL.temporaryDirectory
+        .appending(path: "AppModelTests-" + UUID().uuidString)
+        .appending(path: "known_hosts.json"))
+    return AppModel(store: store, hostKeys: hostKeys, defaults: defaults)
+}
+
 @MainActor
 @Suite("App model")
 struct AppModelTests {
     @Test("Saving a key shows its details, locked")
     func saveShowsDetails() async throws {
-        let model = AppModel(store: InMemoryKeyStore())
+        let model = try makeModel(defaults: freshDefaults())
         let key = try KeyImporter.importKey(from: testKeyText)
         try await model.save(key)
         #expect(model.keyInfo?.fingerprint == key.file.fingerprint)
@@ -28,7 +44,7 @@ struct AppModelTests {
     @Test("Unlocking asks once and then stays unlocked")
     func unlockAsksOnce() async throws {
         let store = InMemoryKeyStore()
-        let model = AppModel(store: store)
+        let model = try makeModel(store: store, defaults: freshDefaults())
         try await model.save(KeyImporter.importKey(from: testKeyText))
         try await model.unlock()
         try await model.unlock()
@@ -39,11 +55,44 @@ struct AppModelTests {
 
     @Test("Deleting the key clears it and locks the vault")
     func deleteClears() async throws {
-        let model = AppModel(store: InMemoryKeyStore())
+        let model = try makeModel(defaults: freshDefaults())
         try await model.save(KeyImporter.importKey(from: testKeyText))
         try await model.unlock()
         try await model.deleteKey()
         #expect(model.keyInfo == nil)
         #expect(!model.isUnlocked)
+    }
+
+    @Test("A new install starts with the default host, port 22 and no username")
+    func defaultProfile() throws {
+        let model = try makeModel(defaults: freshDefaults())
+        #expect(model.profile == AppModel.defaultProfile)
+        #expect(model.profile.port == 22)
+        #expect(model.profile.username.isEmpty)
+        #expect(!model.profile.isComplete)
+    }
+
+    @Test("A saved profile is read back after a restart, with a connection for it")
+    func profileSurvivesRestart() async throws {
+        let defaults = try freshDefaults()
+        let model = makeModel(defaults: defaults)
+        let profile = ConnectionProfile(host: "cluster.example.edu", port: 2222, username: "testuser")
+        await model.saveProfile(profile)
+        #expect(model.connection.profile == profile)
+        let restarted = makeModel(defaults: defaults)
+        #expect(restarted.profile == profile)
+        #expect(restarted.connection.profile == profile)
+    }
+
+    @Test("A trusted host key shows as saved, and forgetting it clears it")
+    func trustAndForget() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        await model.saveProfile(ConnectionProfile(host: "cluster.example.edu", username: "testuser"))
+        let file = try KeyImporter.importKey(from: testKeyText).file
+        let key = try #require(SSHPublicKey(line: file.publicKeyLine))
+        try await model.trust(key, host: "cluster.example.edu", port: 22)
+        #expect(model.pinnedHostKey?.key == key)
+        try await model.forgetHostKey()
+        #expect(model.pinnedHostKey == nil)
     }
 }

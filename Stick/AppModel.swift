@@ -1,15 +1,26 @@
+import CryptoKit
 import Foundation
 import Observation
 import StickCore
 
-/// What the screens share: the saved key's public details and the vault that unlocks it.
+/// What the screens share: the saved key and the vault that unlocks it, the cluster's
+/// connection profile, and the connection itself.
 @Observable
 final class AppModel {
     /// The words iOS shows when it asks for Face ID or the passcode.
     static let unlockReason = "Unlock your SSH key"
 
+    /// The profile a new install starts with: the cluster Stick is tested against.
+    /// The username stays blank until the user types it.
+    static let defaultProfile = ConnectionProfile(host: "login.explorer.northeastern.edu", username: "")
+
+    /// Where the profile is saved in `UserDefaults`.
+    static let profileKey = "connectionProfile"
+
     let store: any KeyStore
     let vault: KeyVault
+    let hostKeys: HostKeyStore
+    private let defaults: UserDefaults
 
     /// The saved key's public details, or `nil` before a key is imported.
     private(set) var keyInfo: StoredKeyInfo?
@@ -17,34 +28,113 @@ final class AppModel {
     /// Whether the key is unlocked, so connecting won't ask for Face ID.
     private(set) var isUnlocked = false
 
-    init(store: any KeyStore = KeychainKeyStore()) {
+    /// Where and as whom Stick connects.
+    private(set) var profile: ConnectionProfile
+
+    /// The connection for the current profile.
+    private(set) var connection: ConnectionManager
+
+    /// Whether an SSH session is open now.
+    private(set) var isConnected = false
+
+    /// The host key pinned for the current profile's host, or `nil` before the first connection.
+    private(set) var pinnedHostKey: PinnedHostKey?
+
+    init(
+        store: any KeyStore = KeychainKeyStore(),
+        hostKeys: HostKeyStore = HostKeyStore(),
+        defaults: UserDefaults = .standard
+    ) {
+        let vault = KeyVault(store: store)
+        let saved = defaults.data(forKey: Self.profileKey)
+            .flatMap { try? JSONDecoder().decode(ConnectionProfile.self, from: $0) }
+        let profile = saved ?? Self.defaultProfile
         self.store = store
-        vault = KeyVault(store: store)
+        self.vault = vault
+        self.hostKeys = hostKeys
+        self.defaults = defaults
+        self.profile = profile
+        connection = ConnectionManager(profile: profile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
     }
 
-    /// Reads the saved key's details again, without Face ID.
+    /// Reads the saved key's details, the connection's state and the pinned host key
+    /// again, without Face ID.
     func refresh() async {
         keyInfo = try? await store.info(name: KeyVault.defaultName)
         isUnlocked = await vault.isUnlocked
+        isConnected = await connection.isConnected
+        pinnedHostKey = try? await hostKeys.pinnedKey(host: profile.host, port: profile.port)
     }
 
-    /// Saves an imported key in place of the one before, and locks the vault.
+    /// Saves an imported key in place of the one before, locks the vault and closes
+    /// the session that used the old key.
     func save(_ key: ImportedKey) async throws {
         try await store.save(key, name: KeyVault.defaultName)
         await vault.lock()
+        await connection.disconnect()
         await refresh()
     }
 
-    /// Deletes the saved key.
+    /// Deletes the saved key and closes the session that used it.
     func deleteKey() async throws {
         try await store.delete(name: KeyVault.defaultName)
         await vault.lock()
+        await connection.disconnect()
         await refresh()
     }
 
     /// Unlocks the key with Face ID or the passcode, unless it is already unlocked.
     func unlock() async throws {
         _ = try await vault.privateKey(reason: Self.unlockReason)
+        await refresh()
+    }
+
+    /// Saves a changed profile, and closes the connection made for the old one.
+    func saveProfile(_ newProfile: ConnectionProfile) async {
+        guard newProfile != profile else { return }
+        await connection.disconnect()
+        profile = newProfile
+        defaults.set(try? JSONEncoder().encode(newProfile), forKey: Self.profileKey)
+        connection = ConnectionManager(profile: newProfile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
+        await refresh()
+    }
+
+    /// Runs a command on the cluster and returns what it printed. The first run
+    /// connects, which asks for Face ID when the key is locked.
+    func run(_ command: String) async throws -> String {
+        do {
+            let output = try await connection.run(command)
+            await refresh()
+            return output
+        } catch {
+            await refresh()
+            throw error
+        }
+    }
+
+    /// Pins a host key the user has checked.
+    func trust(_ key: SSHPublicKey, host: String, port: Int) async throws {
+        try await hostKeys.pin(key, host: host, port: port)
+        await refresh()
+    }
+
+    /// Forgets the current host's saved key, so the next connection asks again.
+    func forgetHostKey() async throws {
+        await connection.disconnect()
+        try await hostKeys.forget(host: profile.host, port: profile.port)
+        await refresh()
+    }
+
+    /// Forgets every saved host key, as when their file can't be read.
+    func forgetAllHostKeys() async throws {
+        await connection.disconnect()
+        try await hostKeys.forgetAll()
+        await refresh()
+    }
+
+    /// Closes the session.
+    func disconnect() async {
+        await connection.disconnect()
         await refresh()
     }
 
@@ -58,4 +148,21 @@ final class AppModel {
         await vault.cameBack()
         await refresh()
     }
+
+    #if DEBUG
+    /// Pins a made-up key for the current host, so the next connection shows the
+    /// changed-key warning. For checking that warning on a device; debug builds only.
+    func pinWrongHostKeyForTesting() async throws {
+        var blob = Data()
+        let fields = [Data("ssh-ed25519".utf8), Curve25519.Signing.PrivateKey().publicKey.rawRepresentation]
+        for field in fields {
+            withUnsafeBytes(of: UInt32(field.count).bigEndian) { blob.append(contentsOf: $0) }
+            blob.append(field)
+        }
+        guard let key = SSHPublicKey(line: "ssh-ed25519 " + blob.base64EncodedString()) else { return }
+        await connection.disconnect()
+        try await hostKeys.pin(key, host: profile.host, port: profile.port)
+        await refresh()
+    }
+    #endif
 }

@@ -1,7 +1,7 @@
 import StickCore
 import SwiftUI
 
-/// The home screen. M1 adds the SSH key; later milestones add connections and runs.
+/// The home screen: the SSH key and the cluster connection. Later milestones add runs.
 struct ContentView: View {
     @Environment(AppModel.self) private var model
 
@@ -13,6 +13,13 @@ struct ContentView: View {
                         KeyView()
                     } label: {
                         LabeledContent("Key", value: keyStatus)
+                    }
+                }
+                Section("Cluster") {
+                    NavigationLink {
+                        ConnectionView()
+                    } label: {
+                        LabeledContent("Connection", value: connectionStatus)
                     }
                 }
                 Section {
@@ -28,6 +35,11 @@ struct ContentView: View {
     private var keyStatus: String {
         guard model.keyInfo != nil else { return "None" }
         return model.isUnlocked ? "Unlocked" : "Locked"
+    }
+
+    private var connectionStatus: String {
+        guard model.profile.isComplete else { return "Not set up" }
+        return model.isConnected ? "Connected" : "Not connected"
     }
 }
 
