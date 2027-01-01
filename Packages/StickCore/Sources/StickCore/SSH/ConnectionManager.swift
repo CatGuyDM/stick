@@ -83,6 +83,59 @@ public actor ConnectionManager {
         }
     }
 
+    /// Starts a pasted block on the server and returns what it reports, in order.
+    ///
+    /// Opens a session first when none is open. The block runs as `BlockCommand` sends
+    /// it, and the events end with exactly one of `.finished` or `.endedWithoutStatus`.
+    /// A block is never sent twice: if the connection drops while it runs, the events
+    /// end with `.endedWithoutStatus`, and the next command reconnects.
+    ///
+    /// - Throws: `BlockError` for a block Stick won't send, before anything connects;
+    ///   then what `connect()` throws, and `ConnectionError` when the command can't start.
+    public func runBlock(_ block: String) async throws -> AsyncStream<RunEvent> {
+        let token = RunToken()
+        let command = try BlockCommand.command(for: block, token: token)
+        let client = try await session()
+        let output: AsyncThrowingStream<ExecCommandOutput, any Error>
+        do {
+            output = try await client.executeCommandStream(command)
+        } catch {
+            if self.client === client, !client.isConnected {
+                self.client = nil
+            }
+            throw ConnectionError.fromRunning(error, host: profile.host)
+        }
+
+        let host = profile.host
+        let dropped = ConnectionError.disconnected(host: HostKeyStore.normalized(host))
+        let (events, continuation) = AsyncStream.makeStream(of: RunEvent.self)
+        let task = Task {
+            var reader = RunReader(token: token)
+            var ending: [RunEvent]
+            do {
+                for try await chunk in output {
+                    for event in reader.read(chunk) {
+                        continuation.yield(event)
+                    }
+                }
+                ending = reader.end(reportedStatus: nil, reason: client.isConnected ? nil : dropped)
+            } catch let failed as SSHClient.CommandFailed {
+                ending = reader.end(reportedStatus: failed.exitCode, reason: nil)
+            } catch {
+                let reason = ConnectionError.fromRunning(error, host: host) as? ConnectionError
+                ending = reader.end(reportedStatus: nil, reason: reason ?? dropped)
+            }
+            for event in ending {
+                continuation.yield(event)
+            }
+            continuation.finish()
+        }
+        // Leaving the events stops Stick reading them; the block itself runs on until it
+        // ends or Stop signals it.
+        continuation.onTermination = { _ in task.cancel() }
+        return events
+    }
+
     /// Closes the session, if one is open.
     public func disconnect() async {
         guard let client else { return }

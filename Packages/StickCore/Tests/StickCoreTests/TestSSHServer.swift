@@ -8,12 +8,23 @@ import Testing
 
 /// A small SSH server on 127.0.0.1 for the connection tests.
 ///
-/// It is written straight on NIOSSH, so every reply comes in a fixed order: the output,
-/// then the exit status, then the end of the channel. It accepts one client key and
-/// answers each command from `reply`.
+/// It is written straight on NIOSSH, so every reply comes in a fixed order: standard
+/// output, standard error, the exit status if there is one, then the end of the channel.
+/// It accepts one client key and answers each command from `reply` or `answer`.
 final class TestSSHServer: Sendable {
     /// What the server answers for a command: its output and its exit status.
     typealias Reply = @Sendable (String) -> (output: String, exitStatus: Int)
+
+    /// A fuller answer: both kinds of output, and an exit status that can be left out.
+    struct Answer: Sendable {
+        var output = ""
+        var errors = ""
+        /// `nil` closes the channel without one, as when a command is killed.
+        var exitStatus: Int? = 0
+        /// Keeps the channel open after the output, as a long command would, until the
+        /// test drops the connection.
+        var keepsRunning = false
+    }
 
     /// The port the server listens on, picked by the system.
     let port: Int
@@ -37,6 +48,17 @@ final class TestSSHServer: Sendable {
 
     /// Starts a server that lets in only `acceptedKey`, with a new random host key.
     static func start(acceptedKey: SSHPublicKey, reply: @escaping Reply) async throws -> TestSSHServer {
+        try await start(acceptedKey: acceptedKey, answer: { command in
+            let (output, exitStatus) = reply(command)
+            return Answer(output: output, exitStatus: exitStatus)
+        })
+    }
+
+    /// Starts a server that lets in only `acceptedKey` and answers with `answer`.
+    static func start(
+        acceptedKey: SSHPublicKey,
+        answer: @escaping @Sendable (String) -> Answer
+    ) async throws -> TestSSHServer {
         let hostSigningKey = Curve25519.Signing.PrivateKey()
         let hostKeyBytes = hostSigningKey.rawRepresentation
         let hostPublicKey = NIOSSHPrivateKey(ed25519Key: hostSigningKey).publicKey
@@ -58,7 +80,7 @@ final class TestSSHServer: Sendable {
                         allocator: channel.allocator,
                         inboundChildChannelInitializer: { child, _ in
                             child.eventLoop.makeCompletedFuture {
-                                let handler = CommandReplier(reply: reply) { command in
+                                let handler = CommandReplier(answer: answer) { command in
                                     state.withLockedValue { $0.commands.append(command) }
                                 }
                                 try child.pipeline.syncOperations.addHandler(handler)
@@ -126,16 +148,19 @@ private final class AcceptOneKey: NIOSSHServerUserAuthenticationDelegate, Sendab
     }
 }
 
-/// Answers one exec request on an SSH channel: output, exit status, then close.
+/// Answers one exec request on an SSH channel: output, errors, exit status, then close.
 private final class CommandReplier: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     typealias OutboundOut = SSHChannelData
 
-    private let reply: TestSSHServer.Reply
+    private let answer: @Sendable (String) -> TestSSHServer.Answer
     private let record: @Sendable (String) -> Void
 
-    init(reply: @escaping TestSSHServer.Reply, record: @escaping @Sendable (String) -> Void) {
-        self.reply = reply
+    init(
+        answer: @escaping @Sendable (String) -> TestSSHServer.Answer,
+        record: @escaping @Sendable (String) -> Void
+    ) {
+        self.answer = answer
         self.record = record
     }
 
@@ -149,13 +174,25 @@ private final class CommandReplier: ChannelInboundHandler {
             return
         }
         record(exec.command)
-        let (output, exitStatus) = reply(exec.command)
+        let reply = answer(exec.command)
         let channel = context.channel
         if exec.wantReply {
             channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
         }
-        let data = SSHChannelData(type: .channel, data: .byteBuffer(channel.allocator.buffer(string: output)))
-        context.writeAndFlush(wrapOutboundOut(data), promise: nil)
+        let output = SSHChannelData(type: .channel, data: .byteBuffer(channel.allocator.buffer(string: reply.output)))
+        context.write(wrapOutboundOut(output), promise: nil)
+        if !reply.errors.isEmpty {
+            let errors = SSHChannelData(type: .stdErr, data: .byteBuffer(channel.allocator.buffer(string: reply.errors)))
+            context.write(wrapOutboundOut(errors), promise: nil)
+        }
+        context.flush()
+        if reply.keepsRunning {
+            return
+        }
+        guard let exitStatus = reply.exitStatus else {
+            channel.close(promise: nil)
+            return
+        }
         channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: exitStatus))
             .whenComplete { _ in channel.close(promise: nil) }
     }
