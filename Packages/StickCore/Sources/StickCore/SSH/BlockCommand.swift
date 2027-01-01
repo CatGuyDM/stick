@@ -47,8 +47,10 @@ public struct RunToken: Hashable, Sendable {
 /// Stop button can signal, and the block's exit status after it ends. `RunMarkers`
 /// reads them and takes them out of what Stick shows. When the last line never comes,
 /// the block didn't report how it ended: the connection dropped, or the command was
-/// killed first. A block whose own shell is killed still reports, as 128 plus the
-/// signal number, because a separate bash waits for it.
+/// killed first. A separate bash waits for the block, so a block whose own shell is
+/// killed still reports, as 128 plus the signal number. That bash also lives through
+/// INT and TERM, so when Stop signals the block's process group, the last line still
+/// comes: 130 after INT, 143 after TERM.
 public enum BlockCommand {
     /// The largest block Stick sends, in bytes of UTF-8.
     ///
@@ -76,6 +78,7 @@ public enum BlockCommand {
         // If decoding fails, the script ends with base64's own error and no lines of its own.
         let script = [
             "S=$(printf %s \(encoded) | base64 -d) || exit",
+            "trap : INT TERM",
             "printf \"%s pgid %s\\n\" \(tag) \"$(ps -o pgid= -p $$)\" >&2",
             "bash -l -c \"$S\" < /dev/null",
             "s=$?",

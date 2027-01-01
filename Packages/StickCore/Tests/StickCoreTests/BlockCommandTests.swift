@@ -41,7 +41,7 @@ struct BlockCommandTests {
             .replacingOccurrences(of: encoded, with: "BASE64")
             .replacingOccurrences(of: token.text, with: "TOKEN")
         #expect(wrapper == """
-            bash -c 'S=$(printf %s BASE64 | base64 -d) || exit; \
+            bash -c 'S=$(printf %s BASE64 | base64 -d) || exit; trap : INT TERM; \
             printf "%s pgid %s\\n" TOKEN "$(ps -o pgid= -p $$)" >&2; bash -l -c "$S" < /dev/null; \
             s=$?; printf "%s exit %s\\n" TOKEN "$s" >&2; exit $s'
             """)
@@ -121,6 +121,61 @@ struct BlockCommandTests {
 
         #expect(result.output == "started\n")
         #expect(markers.exitStatus == 137)
+    }
+
+    @Test("On a real shell, INT to the block's process group stops it, and the last line still comes")
+    func stopsOnInterrupt() throws {
+        let token = RunToken()
+        let command = try BlockCommand.command(for: "echo started\nsleep 30\necho never", token: token)
+        let home = URL.temporaryDirectory.appending(path: "BlockCommandTests-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        // Job control gives the command a process group of its own, as sshd gives it a
+        // session of its own, so the signal can't reach the test runner.
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/bash")
+        process.arguments = ["-c", "set -m; /bin/sh -c \"$1\" & wait $!", "stick-test", command]
+        process.environment = ["HOME": home.path(percentEncoded: false), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        process.standardInput = FileHandle.nullDevice
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+
+        var markers = RunMarkers(token: token)
+        while markers.processGroup == nil {
+            let data = errors.fileHandleForReading.availableData
+            if data.isEmpty {
+                break
+            }
+            _ = markers.filter(Array(data))
+        }
+        var printed = Data()
+        while !String(decoding: printed, as: UTF8.self).contains("started") {
+            let data = output.fileHandleForReading.availableData
+            if data.isEmpty {
+                break
+            }
+            printed += data
+        }
+        let group = try #require(markers.processGroup)
+        try #require(group != Int(getpgrp()))
+
+        let kill = Process()
+        kill.executableURL = URL(filePath: "/bin/bash")
+        kill.arguments = ["-c", "kill -INT -- -\(group)"]
+        try kill.run()
+        kill.waitUntilExit()
+
+        let restOfErrors = try errors.fileHandleForReading.readToEnd() ?? Data()
+        _ = markers.filter(Array(restOfErrors))
+        printed += try output.fileHandleForReading.readToEnd() ?? Data()
+        process.waitUntilExit()
+
+        #expect(String(decoding: printed, as: UTF8.self) == "started\n")
+        #expect(markers.exitStatus == 130)
     }
     #endif
 }
