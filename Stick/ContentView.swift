@@ -1,13 +1,20 @@
 import StickCore
 import SwiftUI
 
-/// The home screen: the SSH key and the cluster connection. Later milestones add runs.
+/// The home screen: running a block, the SSH key and the cluster connection.
 struct ContentView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    NavigationLink {
+                        RunView()
+                    } label: {
+                        LabeledContent("Run a Block", value: model.blockRun.isActive ? "Running" : "")
+                    }
+                }
                 Section("SSH key") {
                     NavigationLink {
                         KeyView()

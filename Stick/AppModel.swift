@@ -5,7 +5,7 @@ import Observation
 import StickCore
 
 /// What the screens share: the saved key and the vault that unlocks it, the cluster's
-/// connection profile, and the connection itself.
+/// connection profile, the connection itself, and the block being run.
 @Observable
 final class AppModel {
     /// The words iOS shows when it asks for Face ID or the passcode.
@@ -43,6 +43,9 @@ final class AppModel {
 
     /// The host key pinned for the current profile's host, or `nil` before the first connection.
     private(set) var pinnedHostKey: PinnedHostKey?
+
+    /// The pasted block and its run, kept while screens come and go.
+    let blockRun = RunModel()
 
     init(
         store: any KeyStore = KeychainKeyStore(),
