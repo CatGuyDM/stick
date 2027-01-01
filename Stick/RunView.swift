@@ -12,6 +12,7 @@ struct RunView: View {
 
     @Environment(AppModel.self) private var model
     @State private var copied: Copied?
+    @State private var showingHistory = false
 
     var body: some View {
         let model = self.model
@@ -69,10 +70,7 @@ struct RunView: View {
                     .buttonStyle(.bordered)
                 }
                 Button("Run") {
-                    Task {
-                        await run.run(on: model.connection)
-                        await model.refresh()
-                    }
+                    Task { await model.runBlock() }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(run.isActive || run.block.isEmpty || model.keyInfo == nil || !model.profile.isComplete)
@@ -109,6 +107,21 @@ struct RunView: View {
         .padding()
         .navigationTitle("Run")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingHistory = true
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                }
+            }
+        }
+        .sheet(isPresented: $showingHistory) {
+            NavigationStack {
+                HistoryView()
+            }
+            .environment(model)
+        }
         .onChange(of: run.output) {
             copied = nil
         }

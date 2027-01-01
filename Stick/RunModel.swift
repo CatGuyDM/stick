@@ -34,6 +34,8 @@ final class RunModel {
     private(set) var processGroup: Int?
     /// What the last Stop did, for the screen.
     private(set) var stopNote: String?
+    /// When the run started, once it has.
+    private(set) var startedAt: Date?
     /// When the run ended, once it has.
     private(set) var endedAt: Date?
 
@@ -59,6 +61,29 @@ final class RunModel {
             return nil
         }
         return Self.report(output: output, ending: ending, endedAt: endedAt, timeZone: .current)
+    }
+
+    /// The run for the history: the block, its output and how it ended. `nil` until
+    /// the run has ended, and for a block that couldn't start.
+    func record(host: String) -> RunRecord? {
+        guard let endedAt else { return nil }
+        let exitStatus: Int?
+        switch phase {
+        case .finished(let status):
+            exitStatus = status
+        case .endedWithoutStatus:
+            exitStatus = nil
+        default:
+            return nil
+        }
+        return RunRecord(
+            host: host,
+            block: block,
+            output: output,
+            exitStatus: exitStatus,
+            startedAt: startedAt ?? endedAt,
+            endedAt: endedAt
+        )
     }
 
     /// What in the block could change what runs, for the Run screen to warn about.
@@ -88,6 +113,7 @@ final class RunModel {
     func run(on connection: ConnectionManager) async {
         guard !isActive else { return }
         clear()
+        startedAt = .now
         phase = .running
         do {
             let events = try await connection.runBlock(block)
@@ -150,6 +176,7 @@ final class RunModel {
         output = ""
         processGroup = nil
         stopNote = nil
+        startedAt = nil
         endedAt = nil
         partialCharacter = []
     }

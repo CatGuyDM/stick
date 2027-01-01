@@ -5,7 +5,7 @@ import Observation
 import StickCore
 
 /// What the screens share: the saved key and the vault that unlocks it, the cluster's
-/// connection profile, the connection itself, and the block being run.
+/// connection profile, the connection itself, the block being run, and past runs.
 @Observable
 final class AppModel {
     /// The words iOS shows when it asks for Face ID or the passcode.
@@ -21,6 +21,7 @@ final class AppModel {
     let store: any KeyStore
     let vault: KeyVault
     let hostKeys: HostKeyStore
+    let history: HistoryStore
     private let defaults: UserDefaults
 
     /// The saved key's public details, or `nil` before a key is imported.
@@ -47,9 +48,13 @@ final class AppModel {
     /// The pasted block and its run, kept while screens come and go.
     let blockRun = RunModel()
 
+    /// Past runs, newest first, as the history last read them.
+    private(set) var records: [RunRecord] = []
+
     init(
         store: any KeyStore = KeychainKeyStore(),
         hostKeys: HostKeyStore = HostKeyStore(),
+        history: HistoryStore = HistoryStore(),
         defaults: UserDefaults = .standard
     ) {
         let vault = KeyVault(store: store)
@@ -59,6 +64,7 @@ final class AppModel {
         self.store = store
         self.vault = vault
         self.hostKeys = hostKeys
+        self.history = history
         self.defaults = defaults
         self.profile = profile
         connection = ConnectionManager(profile: profile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
@@ -117,6 +123,33 @@ final class AppModel {
             await refresh()
             throw error
         }
+    }
+
+    /// Runs the pasted block, then saves the run to the history.
+    func runBlock() async {
+        await blockRun.run(on: connection)
+        if let record = blockRun.record(host: profile.host) {
+            try? await history.save(record)
+            await loadHistory()
+        }
+        await refresh()
+    }
+
+    /// Reads the saved runs again.
+    func loadHistory() async {
+        records = (try? await history.records()) ?? []
+    }
+
+    /// Deletes one saved run.
+    func deleteRecord(_ record: RunRecord) async {
+        try? await history.delete(id: record.id)
+        await loadHistory()
+    }
+
+    /// Deletes every saved run.
+    func clearHistory() async {
+        try? await history.deleteAll()
+        await loadHistory()
     }
 
     /// Pins a host key the user has checked.
