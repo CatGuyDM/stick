@@ -136,6 +136,25 @@ public actor ConnectionManager {
         return events
     }
 
+    /// Opens an interactive shell in a terminal of `size`, for the Terminal screen.
+    ///
+    /// Opens a session first when none is open. The shell gets a channel of its own, so
+    /// blocks and files keep working beside it. If the connection drops, the session's
+    /// events end with `.ended(.dropped)`, and the next command reconnects.
+    ///
+    /// - Throws: what `connect()` throws, and `ConnectionError` when the channel can't open.
+    public func openTerminal(size: TerminalSize) async throws -> TerminalSession {
+        let client = try await session()
+        do {
+            return try await TerminalSession.open(on: client, host: HostKeyStore.normalized(profile.host), size: size)
+        } catch {
+            if self.client === client, !client.isConnected {
+                self.client = nil
+            }
+            throw error
+        }
+    }
+
     /// Opens an SFTP channel on the session, runs `body` with it, then closes the channel.
     ///
     /// Opens a session first when none is open. Each call gets a channel of its own, so

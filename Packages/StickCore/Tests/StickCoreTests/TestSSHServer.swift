@@ -7,13 +7,14 @@ import NIOSSH
 import StickCore
 import Testing
 
-/// A small SSH server on 127.0.0.1 for the connection and file tests.
+/// A small SSH server on 127.0.0.1 for the connection, file and terminal tests.
 ///
 /// It is written straight on NIOSSH, so every reply comes in a fixed order: standard
 /// output, standard error, the exit status if there is one, then the end of the channel.
 /// It accepts one client key and answers each command from `reply` or `answer`. Given a
 /// folder, it also serves SFTP from there with the Mac's own sftp-server, the program
-/// clusters run for SFTP.
+/// clusters run for SFTP. A channel that asks for a shell gets a small one that prompts
+/// with `$ `, echoes what is typed, and ends at `exit` or `exit <status>`.
 final class TestSSHServer: Sendable {
     /// What the server answers for a command: its output and its exit status.
     typealias Reply = @Sendable (String) -> (output: String, exitStatus: Int)
@@ -40,6 +41,11 @@ final class TestSSHServer: Sendable {
     private struct State {
         var connections: [Channel] = []
         var commands: [String] = []
+        var terminals: [String] = []
+        var environment: [String] = []
+        var shellCount = 0
+        var windowChanges: [String] = []
+        var typed: [UInt8] = []
     }
 
     private init(port: Int, hostKey: SSHPublicKey, listener: Channel, state: NIOLockedValueBox<State>) {
@@ -93,6 +99,21 @@ final class TestSSHServer: Sendable {
                             child.eventLoop.makeCompletedFuture {
                                 let handler = CommandReplier(answer: answer, sftpFolder: sftpFolder) { command in
                                     state.withLockedValue { $0.commands.append(command) }
+                                } note: { note in
+                                    state.withLockedValue { state in
+                                        switch note {
+                                        case .terminal(let text):
+                                            state.terminals.append(text)
+                                        case .environment(let text):
+                                            state.environment.append(text)
+                                        case .shell:
+                                            state.shellCount += 1
+                                        case .windowChange(let text):
+                                            state.windowChanges.append(text)
+                                        case .typed(let bytes):
+                                            state.typed += bytes
+                                        }
+                                    }
                                 }
                                 try child.pipeline.syncOperations.addHandler(handler)
                             }
@@ -111,6 +132,31 @@ final class TestSSHServer: Sendable {
     /// The commands the server has received, in order.
     var commands: [String] {
         state.withLockedValue { $0.commands }
+    }
+
+    /// The terminals asked for, as "type columnsxrows", such as "xterm-256color 80x24".
+    var terminals: [String] {
+        state.withLockedValue { $0.terminals }
+    }
+
+    /// The environment variables asked for, as "NAME=value".
+    var environment: [String] {
+        state.withLockedValue { $0.environment }
+    }
+
+    /// How many shells have started.
+    var shellCount: Int {
+        state.withLockedValue { $0.shellCount }
+    }
+
+    /// The window changes, as "columnsxrows", in order.
+    var windowChanges: [String] {
+        state.withLockedValue { $0.windowChanges }
+    }
+
+    /// Every byte typed into a shell, in order.
+    var typed: [UInt8] {
+        state.withLockedValue { $0.typed }
     }
 
     /// How many connections the server has accepted.
@@ -159,39 +205,102 @@ private final class AcceptOneKey: NIOSSHServerUserAuthenticationDelegate, Sendab
     }
 }
 
+/// What the server notes about a terminal session.
+private enum ShellNote: Sendable {
+    /// A PTY request, as "type columnsxrows".
+    case terminal(String)
+    /// An environment variable, as "NAME=value".
+    case environment(String)
+    /// A shell started.
+    case shell
+    /// A window change, as "columnsxrows".
+    case windowChange(String)
+    /// Bytes typed into the shell.
+    case typed([UInt8])
+}
+
 /// Answers one exec request on an SSH channel: output, errors, exit status, then close.
 /// Serves the SFTP subsystem when the server has a folder for it, and refuses other
-/// subsystems, as a server without them does.
+/// subsystems, as a server without them does. Runs a small shell for a shell request.
 private final class CommandReplier: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     typealias OutboundOut = SSHChannelData
 
     private let answer: @Sendable (String) -> TestSSHServer.Answer
     private let record: @Sendable (String) -> Void
+    private let note: @Sendable (ShellNote) -> Void
     private let sftpFolder: URL?
     private var sftpServer: SFTPServerProcess?
+    private var shellStarted = false
+    private var line: [UInt8] = []
 
     init(
         answer: @escaping @Sendable (String) -> TestSSHServer.Answer,
         sftpFolder: URL?,
-        record: @escaping @Sendable (String) -> Void
+        record: @escaping @Sendable (String) -> Void,
+        note: @escaping @Sendable (ShellNote) -> Void
     ) {
         self.answer = answer
         self.sftpFolder = sftpFolder
         self.record = record
+        self.note = note
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
         context.channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).whenFailure { _ in }
     }
 
-    /// Passes the client's bytes to sftp-server, once SFTP has started.
+    /// Passes the client's bytes to sftp-server once SFTP has started, or to the shell.
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let message = unwrapInboundIn(data)
-        guard let sftpServer, message.type == .channel, case .byteBuffer(let buffer) = message.data else {
+        guard message.type == .channel, case .byteBuffer(let buffer) = message.data else {
             return
         }
-        sftpServer.send(Data(buffer.readableBytesView))
+        if let sftpServer {
+            sftpServer.send(Data(buffer.readableBytesView))
+        } else if shellStarted {
+            let bytes = Array(buffer.readableBytesView)
+            note(.typed(bytes))
+            typeIntoShell(bytes, context: context)
+        }
+    }
+
+    /// What the shell does with typed bytes: echoes them, as a terminal does, and at each
+    /// Return runs the line. `exit` ends the shell with status 0, `exit <n>` with n, and
+    /// any other line just gets a new prompt.
+    private func typeIntoShell(_ bytes: [UInt8], context: ChannelHandlerContext) {
+        for byte in bytes {
+            guard byte == 13 else {
+                line.append(byte)
+                send([byte], context: context)
+                continue
+            }
+            send(Array("\r\n".utf8), context: context)
+            let text = String(decoding: line, as: UTF8.self)
+            line = []
+            if text == "exit" || text.hasPrefix("exit ") {
+                let status = Int(text.dropFirst(5)) ?? 0
+                send(Array("logout\r\n".utf8), context: context)
+                let channel = context.channel
+                channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: status))
+                    .whenComplete { _ in channel.close(promise: nil) }
+                shellStarted = false
+                return
+            }
+            send(Array("$ ".utf8), context: context)
+        }
+    }
+
+    private func send(_ bytes: [UInt8], context: ChannelHandlerContext) {
+        let data = SSHChannelData(type: .channel, data: .byteBuffer(context.channel.allocator.buffer(bytes: bytes)))
+        context.writeAndFlush(wrapOutboundOut(data), promise: nil)
+    }
+
+    /// Answers a request that wants a reply with success.
+    private func succeed(_ wantReply: Bool, on channel: any Channel) {
+        if wantReply {
+            channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
+        }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
@@ -207,6 +316,27 @@ private final class CommandReplier: ChannelInboundHandler {
         }
         if let sftpServer, let event = event as? ChannelEvent, event == .inputClosed {
             sftpServer.stop()
+            return
+        }
+        if let request = event as? SSHChannelRequestEvent.PseudoTerminalRequest {
+            note(.terminal("\(request.term) \(request.terminalCharacterWidth)x\(request.terminalRowHeight)"))
+            succeed(request.wantReply, on: context.channel)
+            return
+        }
+        if let request = event as? SSHChannelRequestEvent.EnvironmentRequest {
+            note(.environment("\(request.name)=\(request.value)"))
+            succeed(request.wantReply, on: context.channel)
+            return
+        }
+        if let request = event as? SSHChannelRequestEvent.ShellRequest {
+            note(.shell)
+            succeed(request.wantReply, on: context.channel)
+            shellStarted = true
+            send(Array("$ ".utf8), context: context)
+            return
+        }
+        if let change = event as? SSHChannelRequestEvent.WindowChangeRequest {
+            note(.windowChange("\(change.terminalCharacterWidth)x\(change.terminalRowHeight)"))
             return
         }
         guard let exec = event as? SSHChannelRequestEvent.ExecRequest else {

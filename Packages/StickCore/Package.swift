@@ -8,7 +8,7 @@ let package = Package(
     name: "StickCore",
     platforms: [
         .iOS(.v17),
-        .macOS(.v14), // Citadel's minimum; `swift test` runs on the Mac
+        .macOS(.v15), // Citadel's PTY calls need macOS 15; `swift test` runs on the Mac
     ],
     products: [
         .library(name: "StickCore", targets: ["StickCore"]),
