@@ -141,6 +141,34 @@ struct AppModelTests {
         #expect(model.pinnedFilesHostKey == nil)
     }
 
+    @Test("Without a files host, forgetting the files host's key forgets the login host's")
+    func forgetSharedFilesHostKey() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        await model.saveProfile(ConnectionProfile(host: "login.cluster.example.edu", username: "testuser"))
+        let file = try KeyImporter.importKey(from: testKeyText).file
+        let key = try #require(SSHPublicKey(line: file.publicKeyLine))
+        try await model.trust(key, host: "login.cluster.example.edu", port: 22)
+        #expect(model.pinnedHostKey?.key == key)
+        try await model.forgetFilesHostKey()
+        #expect(model.pinnedHostKey == nil)
+    }
+
+    @Test("Pinned folders keep their order, skip repeats, and survive a restart")
+    func pinnedFolders() throws {
+        let defaults = try freshDefaults()
+        let model = makeModel(defaults: defaults)
+        #expect(model.pinnedFolders.isEmpty)
+        model.pin(folder: "/projects/lab/testuser")
+        model.pin(folder: "/home/testuser/runs")
+        model.pin(folder: "/projects/lab/testuser")
+        #expect(model.pinnedFolders == ["/projects/lab/testuser", "/home/testuser/runs"])
+        let restarted = makeModel(defaults: defaults)
+        #expect(restarted.pinnedFolders == ["/projects/lab/testuser", "/home/testuser/runs"])
+        restarted.unpin(folder: "/projects/lab/testuser")
+        #expect(restarted.pinnedFolders == ["/home/testuser/runs"])
+        #expect(makeModel(defaults: defaults).pinnedFolders == ["/home/testuser/runs"])
+    }
+
     @Test("The model keeps the network watcher's latest reading")
     func networkReadings() async throws {
         let model = try makeModel(defaults: freshDefaults())

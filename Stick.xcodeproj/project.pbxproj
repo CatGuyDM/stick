@@ -5,17 +5,11 @@
 	};
 	objectVersion = 100;
 	objects = {
-		96B7E4E9A47C435257005F1C /* StickCore */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = StickCore;
-		};
+
+/* Begin PBXBuildFile section */
 		761CB24B07E4795F40A42215 /* StickCore in Frameworks */ = {isa = PBXBuildFile; productRef = 96B7E4E9A47C435257005F1C /* StickCore */; };
-		4096393B9F5607204D0B8321 /* SwiftTerm */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 8363A60630E4A1AA00C4A95F /* XCRemoteSwiftPackageReference "SwiftTerm" */;
-			productName = SwiftTerm;
-		};
 		F1F718DFCDFAEAFE627B1F04 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 4096393B9F5607204D0B8321 /* SwiftTerm */; };
+/* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
 		836E41BE30E49BBC00A22F0D /* PBXContainerItemProxy */ = {
@@ -103,10 +97,6 @@
 
 /* Begin PBXNativeTarget section */
 		836E41AF30E49BBA00A22F0D /* Stick */ = {
-			packageProductDependencies = (
-				96B7E4E9A47C435257005F1C /* StickCore */,
-				4096393B9F5607204D0B8321 /* SwiftTerm */,
-			);
 			isa = PBXNativeTarget;
 			buildConfigurationList = 836E41D130E49BBC00A22F0D /* Build configuration list for PBXNativeTarget "Stick" */;
 			buildPhases = (
@@ -120,6 +110,10 @@
 				836E41B230E49BBA00A22F0D /* Stick */,
 			);
 			name = Stick;
+			packageProductDependencies = (
+				96B7E4E9A47C435257005F1C /* StickCore */,
+				4096393B9F5607204D0B8321 /* SwiftTerm */,
+			);
 			productName = Stick;
 			productReference = 836E41B030E49BBA00A22F0D /* Stick.app */;
 			productType = "com.apple.product-type.application";
@@ -589,6 +583,18 @@
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		4096393B9F5607204D0B8321 /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8363A60630E4A1AA00C4A95F /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
+		};
+		96B7E4E9A47C435257005F1C /* StickCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = StickCore;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 836E41A830E49BBA00A22F0D /* Project object */;
 }

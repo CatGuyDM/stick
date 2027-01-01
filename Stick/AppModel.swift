@@ -24,6 +24,9 @@ final class AppModel {
     /// Where the profile is saved in `UserDefaults`.
     static let profileKey = "connectionProfile"
 
+    /// Where the pinned folders are saved in `UserDefaults`.
+    static let pinnedFoldersKey = "pinnedFolders"
+
     let store: any KeyStore
     let vault: KeyVault
     let hostKeys: HostKeyStore
@@ -65,6 +68,10 @@ final class AppModel {
     /// Past runs, newest first, as the history last read them.
     private(set) var records: [RunRecord] = []
 
+    /// Folders pinned to the Files screen, as absolute paths on the files host, in the
+    /// order they were pinned.
+    private(set) var pinnedFolders: [String]
+
     init(
         store: any KeyStore = KeychainKeyStore(),
         hostKeys: HostKeyStore = HostKeyStore(),
@@ -81,6 +88,7 @@ final class AppModel {
         self.history = history
         self.defaults = defaults
         self.profile = profile
+        pinnedFolders = defaults.stringArray(forKey: Self.pinnedFoldersKey) ?? []
         let connection = ConnectionManager(profile: profile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
         self.connection = connection
         files = Self.filesConnection(for: profile, sharing: connection, vault: vault, hostKeys: hostKeys)
@@ -172,6 +180,32 @@ final class AppModel {
         }
     }
 
+    /// Lists a folder on the files host. The first call connects, which asks for Face ID
+    /// when the key is locked.
+    func listFolder(_ path: String) async throws -> RemoteFolder {
+        do {
+            let folder = try await FileService(connection: files).list(path)
+            await refresh()
+            return folder
+        } catch {
+            await refresh()
+            throw error
+        }
+    }
+
+    /// Pins a folder to the Files screen, after the others, unless it is pinned already.
+    func pin(folder path: String) {
+        guard !pinnedFolders.contains(path) else { return }
+        pinnedFolders.append(path)
+        defaults.set(pinnedFolders, forKey: Self.pinnedFoldersKey)
+    }
+
+    /// Takes a folder off the Files screen.
+    func unpin(folder path: String) {
+        pinnedFolders.removeAll { $0 == path }
+        defaults.set(pinnedFolders, forKey: Self.pinnedFoldersKey)
+    }
+
     /// Runs the pasted block, then saves the run to the history.
     func runBlock() async {
         await blockRun.run(on: connection)
@@ -212,11 +246,12 @@ final class AppModel {
         await refresh()
     }
 
-    /// Forgets the files host's saved key, so its next connection asks again.
+    /// Forgets the saved key of the host files go through, so its next connection asks
+    /// again. Without a files host, that is the login host's key.
     func forgetFilesHostKey() async throws {
-        guard let filesHost = profile.separateFilesHost else { return }
+        let filesProfile = profile.filesProfile
         await files.disconnect()
-        try await hostKeys.forget(host: filesHost, port: profile.port)
+        try await hostKeys.forget(host: filesProfile.host, port: filesProfile.port)
         await refresh()
     }
 
