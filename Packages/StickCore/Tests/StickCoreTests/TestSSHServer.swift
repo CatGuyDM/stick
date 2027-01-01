@@ -149,6 +149,7 @@ private final class AcceptOneKey: NIOSSHServerUserAuthenticationDelegate, Sendab
 }
 
 /// Answers one exec request on an SSH channel: output, errors, exit status, then close.
+/// Refuses subsystems such as SFTP, as a server without them does.
 private final class CommandReplier: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     typealias OutboundOut = SSHChannelData
@@ -169,6 +170,13 @@ private final class CommandReplier: ChannelInboundHandler {
     }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if let subsystem = event as? SSHChannelRequestEvent.SubsystemRequest {
+            if subsystem.wantReply {
+                context.channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
+            }
+            context.channel.close(promise: nil)
+            return
+        }
         guard let exec = event as? SSHChannelRequestEvent.ExecRequest else {
             context.fireUserInboundEventTriggered(event)
             return

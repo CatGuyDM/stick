@@ -96,6 +96,51 @@ struct AppModelTests {
         #expect(model.pinnedHostKey == nil)
     }
 
+    @Test("A new install moves files through the tested cluster's transfer node")
+    func defaultFilesHost() throws {
+        let model = try makeModel(defaults: freshDefaults())
+        #expect(model.profile.separateFilesHost == "xfer.discovery.neu.edu")
+        #expect(model.files !== model.connection)
+        #expect(model.files.profile.host == "xfer.discovery.neu.edu")
+    }
+
+    @Test("A files host gets a session of its own, with the profile's port and username")
+    func separateFilesSession() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        await model.saveProfile(ConnectionProfile(
+            host: "login.cluster.example.edu",
+            port: 2222,
+            username: "testuser",
+            filesHost: "xfer.cluster.example.edu"
+        ))
+        #expect(model.files !== model.connection)
+        #expect(model.files.profile == ConnectionProfile(host: "xfer.cluster.example.edu", port: 2222, username: "testuser"))
+    }
+
+    @Test("Without a files host, files share the session for blocks")
+    func sharedFilesSession() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        await model.saveProfile(ConnectionProfile(host: "login.cluster.example.edu", username: "testuser"))
+        #expect(model.files === model.connection)
+    }
+
+    @Test("A trusted files host key shows as saved, and forgetting it clears it")
+    func trustAndForgetFilesHostKey() async throws {
+        let model = try makeModel(defaults: freshDefaults())
+        await model.saveProfile(ConnectionProfile(
+            host: "login.cluster.example.edu",
+            username: "testuser",
+            filesHost: "xfer.cluster.example.edu"
+        ))
+        let file = try KeyImporter.importKey(from: testKeyText).file
+        let key = try #require(SSHPublicKey(line: file.publicKeyLine))
+        try await model.trust(key, host: "xfer.cluster.example.edu", port: 22)
+        #expect(model.pinnedFilesHostKey?.key == key)
+        #expect(model.pinnedHostKey == nil)
+        try await model.forgetFilesHostKey()
+        #expect(model.pinnedFilesHostKey == nil)
+    }
+
     @Test("The model keeps the network watcher's latest reading")
     func networkReadings() async throws {
         let model = try makeModel(defaults: freshDefaults())

@@ -3,25 +3,30 @@ import StickCore
 import SwiftUI
 import UIKit
 
-/// The cluster's connection profile, and `hostname` as a first command to check that
-/// the connection works.
+/// The cluster's connection profile, `hostname` as a first command to check that the
+/// connection works, and a check that files can move through the files host.
 struct ConnectionView: View {
     @Environment(AppModel.self) private var model
 
     @State private var host = ""
     @State private var port = ""
     @State private var username = ""
+    @State private var filesHost = ""
     @State private var running = false
+    @State private var checkingFiles = false
     @State private var output: String?
+    @State private var homeFolder: String?
     @State private var note: String?
     @State private var detail: String?
     @State private var storeUnreadable = false
     @State private var prompt: HostKeyPrompt?
-    @State private var confirmingForget = false
+    /// Whether `prompt` came from the files host, so trusting it checks files next.
+    @State private var promptIsForFiles = false
+    @State private var forgetting: HostRole?
 
     var body: some View {
         Form {
-            Section("Cluster") {
+            Section {
                 TextField("Host", text: $host)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -31,13 +36,25 @@ struct ConnectionView: View {
                 TextField("Username", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                TextField("Files host (optional)", text: $filesHost)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            } header: {
+                Text("Cluster")
+            } footer: {
+                Text("""
+                Blocks run on the host. Files move through the files host, such as a \
+                cluster’s transfer node, with the same port, username and key. Leave it \
+                blank to move files through the host.
+                """)
             }
 
             Section {
                 Button(running ? "Running hostname…" : "Run hostname") {
                     Task { await runHostname() }
                 }
-                .disabled(running || !editedProfile.isComplete || model.keyInfo == nil)
+                .disabled(busy || !editedProfile.isComplete || model.keyInfo == nil)
                 LabeledContent("Network", value: model.network?.label ?? "Checking…")
                 LabeledContent("Status", value: model.isConnected ? "Connected" : "Not connected")
                 if model.isConnected {
@@ -59,6 +76,25 @@ struct ConnectionView: View {
                 }
             }
 
+            Section {
+                LabeledContent("Files host", value: editedProfile.filesProfile.host)
+                Button(checkingFiles ? "Checking files host…" : "Check Files Host") {
+                    Task { await checkFiles() }
+                }
+                .disabled(busy || !editedProfile.isComplete || model.keyInfo == nil)
+                if let homeFolder {
+                    LabeledContent("Home folder") {
+                        Text(homeFolder)
+                            .font(.body.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            } header: {
+                Text("Files")
+            } footer: {
+                Text("Opens SFTP on the files host and shows the folder where uploads start.")
+            }
+
             if let note {
                 Section {
                     Text(note)
@@ -78,11 +114,16 @@ struct ConnectionView: View {
 
             if let pinned = model.pinnedHostKey {
                 Section("Saved host key") {
-                    LabeledContent("Type", value: pinned.key.keyType)
-                    FingerprintRow(title: "Fingerprint", fingerprint: pinned.key.fingerprint)
-                    LabeledContent("Saved", value: pinned.pinnedAt.formatted(date: .abbreviated, time: .shortened))
-                    Button("Forget Saved Host Key", role: .destructive) {
-                        confirmingForget = true
+                    SavedHostKeyRows(pinned: pinned) {
+                        forgetting = .host
+                    }
+                }
+            }
+
+            if let pinned = model.pinnedFilesHostKey {
+                Section("Saved host key, files host") {
+                    SavedHostKeyRows(pinned: pinned) {
+                        forgetting = .filesHost
                     }
                 }
             }
@@ -101,68 +142,112 @@ struct ConnectionView: View {
         }
         .navigationTitle("Connection")
         .sheet(item: $prompt) { prompt in
-            HostKeySheet(prompt: prompt) {
-                Task { await trustAndRun(prompt) }
+            HostKeySheet(
+                prompt: prompt,
+                trustTitle: promptIsForFiles ? "Trust and Check Files Host" : "Trust and Run hostname"
+            ) {
+                Task { await trustAndRetry(prompt) }
             } forget: {
-                Task { await forgetSavedKey() }
+                Task { await forgetSavedKey(promptIsForFiles ? .filesHost : .host) }
             }
         }
-        .confirmationDialog("Forget the saved host key?", isPresented: $confirmingForget, titleVisibility: .visible) {
+        .confirmationDialog(
+            "Forget the saved host key?",
+            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+            titleVisibility: .visible,
+            presenting: forgetting
+        ) { role in
             Button("Forget Host Key", role: .destructive) {
-                Task { await forgetSavedKey() }
+                Task { await forgetSavedKey(role) }
             }
-        } message: {
+        } message: { _ in
             Text("The next connection shows the host’s fingerprint again for you to check.")
         }
         .task {
             host = model.profile.host
             port = String(model.profile.port)
             username = model.profile.username
+            filesHost = model.profile.filesHost ?? ""
             await model.refresh()
         }
     }
 
     /// The profile as the fields now read.
     private var editedProfile: ConnectionProfile {
-        ConnectionProfile(
+        let files = filesHost.trimmingCharacters(in: .whitespaces)
+        return ConnectionProfile(
             host: host.trimmingCharacters(in: .whitespaces),
             port: Int(port.trimmingCharacters(in: .whitespaces)) ?? 0,
-            username: username.trimmingCharacters(in: .whitespaces)
+            username: username.trimmingCharacters(in: .whitespaces),
+            filesHost: files.isEmpty ? nil : files
         )
+    }
+
+    /// Whether a check is under way, so no other can start.
+    private var busy: Bool {
+        running || checkingFiles
     }
 
     private func runHostname() async {
         running = true
         defer { running = false }
-        note = nil
-        detail = nil
-        storeUnreadable = false
+        clearNote()
         await model.saveProfile(editedProfile)
         do {
             output = try await model.run("hostname").trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch let error as HostKeyError {
+        } catch {
+            show(error, for: .host)
+        }
+    }
+
+    private func checkFiles() async {
+        checkingFiles = true
+        defer { checkingFiles = false }
+        clearNote()
+        homeFolder = nil
+        await model.saveProfile(editedProfile)
+        do {
+            homeFolder = try await model.homeFolder()
+        } catch {
+            show(error, for: .filesHost)
+        }
+    }
+
+    private func clearNote() {
+        note = nil
+        detail = nil
+        storeUnreadable = false
+    }
+
+    /// Shows what went wrong: a sheet for a host key to check, or a note.
+    private func show(_ error: any Error, for role: HostRole) {
+        switch error {
+        case let error as HostKeyError:
             switch error {
             case .firstConnection(let host, let port, let presented):
+                promptIsForFiles = role == .filesHost
                 prompt = .firstConnection(host: host, port: port, key: presented)
             case .changedKey(let pinned, let presented):
+                promptIsForFiles = role == .filesHost
                 prompt = .changedKey(pinned: pinned, presented: presented)
             case .unreadableStore:
                 note = error.message
                 storeUnreadable = true
             }
-        } catch let error as ConnectionError {
+        case let error as ConnectionError:
             note = error.message
             if case .unreachable(_, let text) = error {
                 detail = text
             }
-        } catch let error as KeyStoreError {
+        case let error as KeyStoreError:
             note = error.message
-        } catch {
+        default:
             note = error.localizedDescription
         }
     }
 
-    private func trustAndRun(_ prompt: HostKeyPrompt) async {
+    /// Pins the key the user checked, then runs again the check that stopped at it.
+    private func trustAndRetry(_ prompt: HostKeyPrompt) async {
         guard case .firstConnection(let host, let port, let key) = prompt else { return }
         do {
             try await model.trust(key, host: host, port: port)
@@ -173,13 +258,23 @@ struct ConnectionView: View {
             note = error.localizedDescription
             return
         }
-        await runHostname()
+        if promptIsForFiles {
+            await checkFiles()
+        } else {
+            await runHostname()
+        }
     }
 
-    private func forgetSavedKey() async {
+    private func forgetSavedKey(_ role: HostRole) async {
         do {
-            try await model.forgetHostKey()
-            note = "Forgot the saved host key. Run hostname to check the host’s fingerprint again."
+            switch role {
+            case .host:
+                try await model.forgetHostKey()
+                note = "Forgot the saved host key. Run hostname to check the host’s fingerprint again."
+            case .filesHost:
+                try await model.forgetFilesHostKey()
+                note = "Forgot the files host’s saved key. Check Files Host to check its fingerprint again."
+            }
         } catch let error as HostKeyError {
             note = error.message
         } catch {
@@ -209,6 +304,14 @@ struct ConnectionView: View {
     #endif
 }
 
+/// Which of the profile's hosts something is about.
+enum HostRole {
+    /// The login host, where blocks run.
+    case host
+    /// The files host, when it is separate.
+    case filesHost
+}
+
 /// A host key decision for the user: trust a first connection's key, or read the
 /// warning about a changed one.
 enum HostKeyPrompt: Identifiable {
@@ -228,6 +331,8 @@ enum HostKeyPrompt: Identifiable {
 /// Shows a host's key for the user to check, or warns that it has changed.
 struct HostKeySheet: View {
     let prompt: HostKeyPrompt
+    /// The button that trusts the key, named for what happens next.
+    let trustTitle: String
     let trust: () -> Void
     let forget: () -> Void
 
@@ -254,7 +359,7 @@ struct HostKeySheet: View {
                         """)
                     }
                     Section {
-                        Button("Trust and Run hostname") {
+                        Button(trustTitle) {
                             dismiss()
                             trust()
                         }
@@ -298,6 +403,21 @@ struct HostKeySheet: View {
             "Check the Host Key"
         case .changedKey:
             "Host Key Changed"
+        }
+    }
+}
+
+/// A saved host key's type, fingerprint and date, and a button to forget it.
+struct SavedHostKeyRows: View {
+    let pinned: PinnedHostKey
+    let forget: () -> Void
+
+    var body: some View {
+        LabeledContent("Type", value: pinned.key.keyType)
+        FingerprintRow(title: "Fingerprint", fingerprint: pinned.key.fingerprint)
+        LabeledContent("Saved", value: pinned.pinnedAt.formatted(date: .abbreviated, time: .shortened))
+        Button("Forget Saved Host Key", role: .destructive) {
+            forget()
         }
     }
 }

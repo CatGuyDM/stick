@@ -14,6 +14,8 @@ public enum ConnectionError: Error, Equatable, Sendable {
     case disconnected(host: String)
     /// The server wouldn't start the command.
     case commandRefused(host: String)
+    /// The server wouldn't start SFTP, which Stick needs to move files.
+    case noSFTP(host: String)
     /// The server's host key is in a form Stick can't check yet, such as a certificate.
     case uncheckableHostKey(host: String)
     /// The command ran and ended with a non-zero exit status.
@@ -41,6 +43,11 @@ public enum ConnectionError: Error, Equatable, Sendable {
             """
         case .commandRefused(let host):
             "\(host) wouldn’t start the command."
+        case .noSFTP(let host):
+            """
+            \(host) wouldn’t start SFTP, so Stick can’t move files through it. Check the files \
+            host on the Connection screen.
+            """
         case .uncheckableHostKey(let host):
             "\(host) showed a host key Stick can’t check yet, such as a certificate, so Stick didn’t connect."
         case .commandFailed(let exitCode):

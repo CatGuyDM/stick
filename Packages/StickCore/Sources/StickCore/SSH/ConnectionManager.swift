@@ -136,11 +136,52 @@ public actor ConnectionManager {
         return events
     }
 
+    /// Opens an SFTP channel on the session, runs `body` with it, then closes the channel.
+    ///
+    /// Opens a session first when none is open. Each call gets a channel of its own, so
+    /// several can run at once over one session. If the connection drops, the next
+    /// command reconnects.
+    ///
+    /// - Throws: what `connect()` throws, `ConnectionError.noSFTP` when the server won't
+    ///   start SFTP, `ConnectionError.disconnected` when the connection drops, and
+    ///   otherwise what `body` throws.
+    func withSFTP<T: Sendable>(_ body: @Sendable (SFTPClient) async throws -> T) async throws -> T {
+        let client = try await session()
+        let sftp: SFTPClient
+        do {
+            sftp = try await client.openSFTP()
+        } catch {
+            throw dropped(client) ?? ConnectionError.noSFTP(host: HostKeyStore.normalized(profile.host))
+        }
+        let result: T
+        do {
+            result = try await body(sftp)
+        } catch {
+            try? await sftp.close()
+            if let reason = dropped(client) {
+                throw reason
+            }
+            throw error
+        }
+        try? await sftp.close()
+        return result
+    }
+
     /// Closes the session, if one is open.
     public func disconnect() async {
         guard let client else { return }
         self.client = nil
         try? await client.close()
+    }
+
+    /// When `client`'s connection has dropped: forgets the client, so the next command
+    /// reconnects, and returns the error to report. `nil` while it is still connected.
+    private func dropped(_ client: SSHClient) -> ConnectionError? {
+        guard !client.isConnected else { return nil }
+        if self.client === client {
+            self.client = nil
+        }
+        return .disconnected(host: HostKeyStore.normalized(profile.host))
     }
 
     /// The open session, or a new one. Calls made while a session is opening wait for it.

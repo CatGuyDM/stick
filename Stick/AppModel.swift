@@ -5,15 +5,21 @@ import Observation
 import StickCore
 
 /// What the screens share: the saved key and the vault that unlocks it, the cluster's
-/// connection profile, the connection itself, the block being run, and past runs.
+/// connection profile, the connections for blocks and for files, the block being run,
+/// and past runs.
 @Observable
 final class AppModel {
     /// The words iOS shows when it asks for Face ID or the passcode.
     static let unlockReason = "Unlock your SSH key"
 
-    /// The profile a new install starts with: the cluster Stick is tested against.
-    /// The username stays blank until the user types it.
-    static let defaultProfile = ConnectionProfile(host: "login.explorer.northeastern.edu", username: "")
+    /// The profile a new install starts with: the cluster Stick is tested against, whose
+    /// operators ask that files move through its transfer node. The username stays blank
+    /// until the user types it.
+    static let defaultProfile = ConnectionProfile(
+        host: "login.explorer.northeastern.edu",
+        username: "",
+        filesHost: "xfer.discovery.neu.edu"
+    )
 
     /// Where the profile is saved in `UserDefaults`.
     static let profileKey = "connectionProfile"
@@ -33,8 +39,12 @@ final class AppModel {
     /// Where and as whom Stick connects.
     private(set) var profile: ConnectionProfile
 
-    /// The connection for the current profile.
+    /// The connection for the current profile, where blocks run.
     private(set) var connection: ConnectionManager
+
+    /// The connection files move over: a session on the profile's files host, or
+    /// `connection` itself when the profile has none.
+    private(set) var files: ConnectionManager
 
     /// Whether an SSH session is open now.
     private(set) var isConnected = false
@@ -44,6 +54,10 @@ final class AppModel {
 
     /// The host key pinned for the current profile's host, or `nil` before the first connection.
     private(set) var pinnedHostKey: PinnedHostKey?
+
+    /// The host key pinned for the files host, or `nil` before its first connection and
+    /// when files go through the profile's host.
+    private(set) var pinnedFilesHostKey: PinnedHostKey?
 
     /// The pasted block and its run, kept while screens come and go.
     let blockRun = RunModel()
@@ -67,32 +81,51 @@ final class AppModel {
         self.history = history
         self.defaults = defaults
         self.profile = profile
-        connection = ConnectionManager(profile: profile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
+        let connection = ConnectionManager(profile: profile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
+        self.connection = connection
+        files = Self.filesConnection(for: profile, sharing: connection, vault: vault, hostKeys: hostKeys)
     }
 
-    /// Reads the saved key's details, the connection's state and the pinned host key
+    /// The connection files move over: a new one for a separate files host, or
+    /// `connection`, so both share one session.
+    private static func filesConnection(
+        for profile: ConnectionProfile,
+        sharing connection: ConnectionManager,
+        vault: KeyVault,
+        hostKeys: HostKeyStore
+    ) -> ConnectionManager {
+        guard profile.separateFilesHost != nil else { return connection }
+        return ConnectionManager(profile: profile.filesProfile, vault: vault, hostKeys: hostKeys, unlockReason: unlockReason)
+    }
+
+    /// Reads the saved key's details, the connection's state and the pinned host keys
     /// again, without Face ID.
     func refresh() async {
         keyInfo = try? await store.info(name: KeyVault.defaultName)
         isUnlocked = await vault.isUnlocked
         isConnected = await connection.isConnected
         pinnedHostKey = try? await hostKeys.pinnedKey(host: profile.host, port: profile.port)
+        if let filesHost = profile.separateFilesHost {
+            pinnedFilesHostKey = try? await hostKeys.pinnedKey(host: filesHost, port: profile.port)
+        } else {
+            pinnedFilesHostKey = nil
+        }
     }
 
     /// Saves an imported key in place of the one before, locks the vault and closes
-    /// the session that used the old key.
+    /// the sessions that used the old key.
     func save(_ key: ImportedKey) async throws {
         try await store.save(key, name: KeyVault.defaultName)
         await vault.lock()
-        await connection.disconnect()
+        await disconnectAll()
         await refresh()
     }
 
-    /// Deletes the saved key and closes the session that used it.
+    /// Deletes the saved key and closes the sessions that used it.
     func deleteKey() async throws {
         try await store.delete(name: KeyVault.defaultName)
         await vault.lock()
-        await connection.disconnect()
+        await disconnectAll()
         await refresh()
     }
 
@@ -102,13 +135,14 @@ final class AppModel {
         await refresh()
     }
 
-    /// Saves a changed profile, and closes the connection made for the old one.
+    /// Saves a changed profile, and closes the connections made for the old one.
     func saveProfile(_ newProfile: ConnectionProfile) async {
         guard newProfile != profile else { return }
-        await connection.disconnect()
+        await disconnectAll()
         profile = newProfile
         defaults.set(try? JSONEncoder().encode(newProfile), forKey: Self.profileKey)
         connection = ConnectionManager(profile: newProfile, vault: vault, hostKeys: hostKeys, unlockReason: Self.unlockReason)
+        files = Self.filesConnection(for: newProfile, sharing: connection, vault: vault, hostKeys: hostKeys)
         await refresh()
     }
 
@@ -119,6 +153,19 @@ final class AppModel {
             let output = try await connection.run(command)
             await refresh()
             return output
+        } catch {
+            await refresh()
+            throw error
+        }
+    }
+
+    /// The files host's home folder as SFTP reports it: a check that files can move.
+    /// The first call connects, which asks for Face ID when the key is locked.
+    func homeFolder() async throws -> String {
+        do {
+            let folder = try await FileService(connection: files).homeFolder()
+            await refresh()
+            return folder
         } catch {
             await refresh()
             throw error
@@ -165,20 +212,36 @@ final class AppModel {
         await refresh()
     }
 
+    /// Forgets the files host's saved key, so its next connection asks again.
+    func forgetFilesHostKey() async throws {
+        guard let filesHost = profile.separateFilesHost else { return }
+        await files.disconnect()
+        try await hostKeys.forget(host: filesHost, port: profile.port)
+        await refresh()
+    }
+
     /// Forgets every saved host key, as when their file can't be read.
     func forgetAllHostKeys() async throws {
-        await connection.disconnect()
+        await disconnectAll()
         try await hostKeys.forgetAll()
         await refresh()
     }
 
-    /// Closes the session.
+    /// Closes the sessions.
     func disconnect() async {
-        await connection.disconnect()
+        await disconnectAll()
         await refresh()
     }
 
-    /// Closes the session whenever the network changes in a way a TCP connection doesn't
+    /// Closes the session for blocks, and the one for files when it is separate.
+    private func disconnectAll() async {
+        await connection.disconnect()
+        if files !== connection {
+            await files.disconnect()
+        }
+    }
+
+    /// Closes the sessions whenever the network changes in a way a TCP connection doesn't
     /// survive, such as airplane mode or a move between Wi-Fi and cellular. The next
     /// command then reconnects at once instead of waiting on a dead connection. Runs
     /// until the task that calls it is cancelled.
@@ -199,14 +262,14 @@ final class AppModel {
         await follow(readings)
     }
 
-    /// Keeps each network reading for the Connection screen, and closes the session
-    /// when a change ends it. Returns when the readings end.
+    /// Keeps each network reading for the Connection screen, and closes the sessions
+    /// when a change ends them. Returns when the readings end.
     func follow(_ readings: AsyncStream<NetworkState>) async {
         var previous: NetworkState?
         for await state in readings {
             network = state
             if state.endsSessions(after: previous) {
-                await connection.disconnect()
+                await disconnectAll()
                 await refresh()
             }
             previous = state

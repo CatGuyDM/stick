@@ -164,6 +164,18 @@ struct ConnectionTests {
         #expect(host == "127.0.0.1")
     }
 
+    @Test("A server that won't start SFTP is reported plainly, and the session stays usable")
+    func noSFTP() async throws {
+        let rig = try await makeRig()
+        defer { Task { await rig.server.stop() } }
+        await #expect(throws: ConnectionError.noSFTP(host: "127.0.0.1")) {
+            try await FileService(connection: rig.manager).homeFolder()
+        }
+        let output = try await rig.manager.run("hostname")
+        #expect(output == "test-node-01\n")
+        #expect(rig.server.connectionCount == 1)
+    }
+
     @Test("Disconnecting closes the session, and the next command opens a new one")
     func disconnectThenRun() async throws {
         let rig = try await makeRig()
@@ -188,6 +200,35 @@ struct ConnectionProfileTests {
         #expect(!ConnectionProfile(host: "cluster.example.edu", port: 65536, username: "testuser").isComplete)
     }
 
+    @Test("Files go through the files host, with the profile's port and username")
+    func filesHost() {
+        let profile = ConnectionProfile(
+            host: "login.cluster.example.edu",
+            port: 2222,
+            username: "testuser",
+            filesHost: " xfer.cluster.example.edu "
+        )
+        #expect(profile.separateFilesHost == "xfer.cluster.example.edu")
+        #expect(profile.filesProfile == ConnectionProfile(host: "xfer.cluster.example.edu", port: 2222, username: "testuser"))
+    }
+
+    @Test("A blank files host, or the login host again, means files go through the login host")
+    func noFilesHost() {
+        for filesHost in [nil, "", "   ", "LOGIN.cluster.example.edu", "login.cluster.example.edu."] {
+            let profile = ConnectionProfile(host: "login.cluster.example.edu", username: "testuser", filesHost: filesHost)
+            #expect(profile.separateFilesHost == nil)
+            #expect(profile.filesProfile == ConnectionProfile(host: "login.cluster.example.edu", username: "testuser"))
+        }
+    }
+
+    @Test("A profile saved before files hosts existed still loads")
+    func oldProfileLoads() throws {
+        let saved = Data(#"{"host":"login.cluster.example.edu","port":22,"username":"testuser"}"#.utf8)
+        let profile = try JSONDecoder().decode(ConnectionProfile.self, from: saved)
+        #expect(profile == ConnectionProfile(host: "login.cluster.example.edu", username: "testuser"))
+        #expect(profile.filesHost == nil)
+    }
+
     @Test("Each connection message is one paragraph of whole sentences")
     func messages() {
         let host = "cluster.example.edu"
@@ -197,6 +238,7 @@ struct ConnectionProfileTests {
             .unreachable(host: host, detail: "connection refused"),
             .disconnected(host: host),
             .commandRefused(host: host),
+            .noSFTP(host: host),
             .uncheckableHostKey(host: host),
             .commandFailed(exitCode: 2),
         ]
