@@ -1,4 +1,5 @@
 import CryptoKit
+import Foundation
 import NIOConcurrencyHelpers
 import NIOCore
 import NIOPosix
@@ -6,11 +7,13 @@ import NIOSSH
 import StickCore
 import Testing
 
-/// A small SSH server on 127.0.0.1 for the connection tests.
+/// A small SSH server on 127.0.0.1 for the connection and file tests.
 ///
 /// It is written straight on NIOSSH, so every reply comes in a fixed order: standard
 /// output, standard error, the exit status if there is one, then the end of the channel.
-/// It accepts one client key and answers each command from `reply` or `answer`.
+/// It accepts one client key and answers each command from `reply` or `answer`. Given a
+/// folder, it also serves SFTP from there with the Mac's own sftp-server, the program
+/// clusters run for SFTP.
 final class TestSSHServer: Sendable {
     /// What the server answers for a command: its output and its exit status.
     typealias Reply = @Sendable (String) -> (output: String, exitStatus: Int)
@@ -54,11 +57,19 @@ final class TestSSHServer: Sendable {
         })
     }
 
-    /// Starts a server that lets in only `acceptedKey` and answers with `answer`.
+    /// Starts a server that lets in only `acceptedKey` and answers with `answer`. With
+    /// `sftpFolder`, it also serves SFTP, starting in that folder.
     static func start(
         acceptedKey: SSHPublicKey,
+        sftpFolder: URL? = nil,
         answer: @escaping @Sendable (String) -> Answer
     ) async throws -> TestSSHServer {
+        if sftpFolder != nil {
+            try #require(
+                FileManager.default.isExecutableFile(atPath: SFTPServerProcess.path),
+                "The file tests need the Mac's sftp-server at \(SFTPServerProcess.path)"
+            )
+        }
         let hostSigningKey = Curve25519.Signing.PrivateKey()
         let hostKeyBytes = hostSigningKey.rawRepresentation
         let hostPublicKey = NIOSSHPrivateKey(ed25519Key: hostSigningKey).publicKey
@@ -80,7 +91,7 @@ final class TestSSHServer: Sendable {
                         allocator: channel.allocator,
                         inboundChildChannelInitializer: { child, _ in
                             child.eventLoop.makeCompletedFuture {
-                                let handler = CommandReplier(answer: answer) { command in
+                                let handler = CommandReplier(answer: answer, sftpFolder: sftpFolder) { command in
                                     state.withLockedValue { $0.commands.append(command) }
                                 }
                                 try child.pipeline.syncOperations.addHandler(handler)
@@ -149,19 +160,24 @@ private final class AcceptOneKey: NIOSSHServerUserAuthenticationDelegate, Sendab
 }
 
 /// Answers one exec request on an SSH channel: output, errors, exit status, then close.
-/// Refuses subsystems such as SFTP, as a server without them does.
+/// Serves the SFTP subsystem when the server has a folder for it, and refuses other
+/// subsystems, as a server without them does.
 private final class CommandReplier: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     typealias OutboundOut = SSHChannelData
 
     private let answer: @Sendable (String) -> TestSSHServer.Answer
     private let record: @Sendable (String) -> Void
+    private let sftpFolder: URL?
+    private var sftpServer: SFTPServerProcess?
 
     init(
         answer: @escaping @Sendable (String) -> TestSSHServer.Answer,
+        sftpFolder: URL?,
         record: @escaping @Sendable (String) -> Void
     ) {
         self.answer = answer
+        self.sftpFolder = sftpFolder
         self.record = record
     }
 
@@ -169,12 +185,28 @@ private final class CommandReplier: ChannelInboundHandler {
         context.channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).whenFailure { _ in }
     }
 
+    /// Passes the client's bytes to sftp-server, once SFTP has started.
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let message = unwrapInboundIn(data)
+        guard let sftpServer, message.type == .channel, case .byteBuffer(let buffer) = message.data else {
+            return
+        }
+        sftpServer.send(Data(buffer.readableBytesView))
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        sftpServer?.stop()
+        sftpServer = nil
+        context.fireChannelInactive()
+    }
+
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if let subsystem = event as? SSHChannelRequestEvent.SubsystemRequest {
-            if subsystem.wantReply {
-                context.channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
-            }
-            context.channel.close(promise: nil)
+            startSubsystem(subsystem, on: context.channel)
+            return
+        }
+        if let sftpServer, let event = event as? ChannelEvent, event == .inputClosed {
+            sftpServer.stop()
             return
         }
         guard let exec = event as? SSHChannelRequestEvent.ExecRequest else {
@@ -203,5 +235,70 @@ private final class CommandReplier: ChannelInboundHandler {
         }
         channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: exitStatus))
             .whenComplete { _ in channel.close(promise: nil) }
+    }
+
+    /// Starts sftp-server for an "sftp" request when the server has a folder for it;
+    /// refuses any other subsystem and closes the channel.
+    private func startSubsystem(_ request: SSHChannelRequestEvent.SubsystemRequest, on channel: any Channel) {
+        if request.subsystem == "sftp", let sftpFolder,
+           let server = try? SFTPServerProcess(folder: sftpFolder, channel: channel) {
+            sftpServer = server
+            if request.wantReply {
+                channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
+            }
+            return
+        }
+        if request.wantReply {
+            channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
+        }
+        channel.close(promise: nil)
+    }
+}
+
+/// The Mac's own sftp-server, serving one SFTP channel from a folder. The channel's bytes
+/// go to its standard input, and what it prints goes back to the channel.
+private final class SFTPServerProcess {
+    /// Where macOS keeps sftp-server.
+    static let path = "/usr/libexec/sftp-server"
+
+    private let process: Process
+    private let input: FileHandle
+
+    /// Starts sftp-server in `folder`, sending what it prints to `channel`.
+    init(folder: URL, channel: any Channel) throws {
+        // A write to sftp-server after it exits must fail, not end the test run.
+        signal(SIGPIPE, SIG_IGN)
+        let process = Process()
+        let toServer = Pipe()
+        let fromServer = Pipe()
+        process.executableURL = URL(filePath: Self.path)
+        process.arguments = ["-d", folder.path(percentEncoded: false)]
+        process.standardInput = toServer
+        process.standardOutput = fromServer
+        process.standardError = FileHandle.nullDevice
+        fromServer.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                // sftp-server has exited: end the channel too.
+                handle.readabilityHandler = nil
+                channel.close(promise: nil)
+                return
+            }
+            let buffer = channel.allocator.buffer(bytes: data)
+            channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(buffer)), promise: nil)
+        }
+        try process.run()
+        self.process = process
+        input = toServer.fileHandleForWriting
+    }
+
+    /// Passes bytes from the client to sftp-server.
+    func send(_ data: Data) {
+        try? input.write(contentsOf: data)
+    }
+
+    /// Ends sftp-server's input, which makes it exit.
+    func stop() {
+        try? input.close()
     }
 }
