@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Observation
 import StickCore
 
@@ -136,6 +137,32 @@ final class AppModel {
     func disconnect() async {
         await connection.disconnect()
         await refresh()
+    }
+
+    /// Closes the session whenever the network changes in a way a TCP connection doesn't
+    /// survive, such as airplane mode or a move between Wi-Fi and cellular. The next
+    /// command then reconnects at once instead of waiting on a dead connection. Runs
+    /// until the task that calls it is cancelled.
+    func watchNetwork() async {
+        let (readings, continuation) = AsyncStream.makeStream(of: NetworkState.self)
+        let monitor = NWPathMonitor()
+        // Marked @Sendable so it runs on the monitor's queue, not on the main actor.
+        monitor.pathUpdateHandler = { @Sendable path in
+            continuation.yield(NetworkState(
+                isUsable: path.status == .satisfied,
+                interface: path.availableInterfaces.first?.name
+            ))
+        }
+        monitor.start(queue: DispatchQueue(label: "Stick network watcher"))
+        defer { monitor.cancel() }
+        var previous: NetworkState?
+        for await state in readings {
+            if state.endsSessions(after: previous) {
+                await connection.disconnect()
+                await refresh()
+            }
+            previous = state
+        }
     }
 
     /// Call when Stick goes to the background.

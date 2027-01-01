@@ -9,6 +9,7 @@ struct StickApp: App {
         WindowGroup {
             ContentView()
                 .environment(model)
+                .task { await model.watchNetwork() }
         }
         .onChange(of: scenePhase) { _, phase in
             // The five-minute rule: note when Stick leaves, check when it comes back.
