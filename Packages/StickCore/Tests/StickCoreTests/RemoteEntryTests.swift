@@ -50,6 +50,9 @@ struct RemoteEntryTests {
         #expect(RemotePath.parent(of: "/projects") == "/")
         #expect(RemotePath.parent(of: "/") == "/")
         #expect(RemotePath.parent(of: "runs") == ".")
+        #expect(RemotePath.name(of: "/home/testuser/runs/loss.png") == "loss.png")
+        #expect(RemotePath.name(of: "/home/testuser/runs/") == "runs")
+        #expect(RemotePath.name(of: "loss.png") == "loss.png")
         #expect(RemotePath.sftpPath("~") == ".")
         #expect(RemotePath.sftpPath("~/") == ".")
         #expect(RemotePath.sftpPath("~/runs") == "runs")
@@ -64,6 +67,7 @@ struct RemoteEntryTests {
             .notFound(path: path),
             .permissionDenied(path: path),
             .notAFolder(path: path),
+            .notAFile(path: path),
             .alreadyExists(path: path),
             .failed(path: path, detail: "Failure"),
             .failed(path: path, detail: "Disk quota exceeded."),

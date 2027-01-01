@@ -101,6 +101,15 @@ public enum RemotePath {
         return String(trimmed[..<slash])
     }
 
+    /// The last part of `path`, such as `loss.png` for `/home/me/runs/loss.png`.
+    public static func name(of path: String) -> String {
+        var trimmed = path
+        while trimmed.count > 1, trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+    }
+
     /// `path` as SFTP needs it. SFTP paths start in the home folder and SFTP doesn't
     /// read `~`, so `~` becomes `.` and `~/runs` becomes `runs`.
     public static func sftpPath(_ path: String) -> String {

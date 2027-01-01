@@ -1,3 +1,5 @@
+import Foundation
+
 /// How far a transfer has got.
 public struct TransferProgress: Sendable, Hashable {
     /// Bytes moved so far.
@@ -27,6 +29,22 @@ public struct UploadResult: Sendable, Hashable {
 
     public init(path: String, size: Int64, sha256: String) {
         self.path = path
+        self.size = size
+        self.sha256 = sha256
+    }
+}
+
+/// A file that reached the phone.
+public struct DownloadResult: Sendable, Hashable {
+    /// Where it is on the phone.
+    public let file: URL
+    /// How many bytes arrived.
+    public let size: Int64
+    /// The SHA-256 of the bytes that arrived, as the 64 lowercase hex digits `sha256sum` prints.
+    public let sha256: String
+
+    public init(file: URL, size: Int64, sha256: String) {
+        self.file = file
         self.size = size
         self.sha256 = sha256
     }

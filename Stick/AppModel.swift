@@ -309,6 +309,34 @@ final class AppModel {
         try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
     }
 
+    /// Downloads a file from the files host into a new folder in Stick's caches, for a
+    /// look, and returns where it is on the phone. The first call connects, which asks
+    /// for Face ID when the key is locked. Nothing is left behind when it fails.
+    func download(_ path: String, progress: @escaping @MainActor @Sendable (Double) -> Void) async throws -> URL {
+        let folder = URL.cachesDirectory.appending(path: "Downloads").appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            let result = try await FileService(connection: files).download(path, into: folder) { report in
+                Task { @MainActor in
+                    progress(report.fraction)
+                }
+            }
+            await refresh()
+            return result.file
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            await refresh()
+            throw error
+        }
+    }
+
+    /// Deletes a file `download` returned, with the folder made for it.
+    func discardDownload(_ file: URL) {
+        let folder = file.deletingLastPathComponent()
+        guard folder.deletingLastPathComponent().lastPathComponent == "Downloads" else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
     /// Plain words for an error from Stick's core, for the screen.
     static func message(for error: any Error) -> String {
         switch error {

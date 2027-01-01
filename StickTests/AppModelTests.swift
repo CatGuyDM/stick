@@ -183,6 +183,23 @@ struct AppModelTests {
         #expect(model.uploads.isEmpty)
     }
 
+    @Test("Discarding a download deletes only a folder Stick made for downloads")
+    func discardDownload() throws {
+        let model = try makeModel(defaults: freshDefaults())
+        let base = URL.temporaryDirectory.appending(path: "AppModelTests-" + UUID().uuidString)
+        let made = base.appending(path: "Downloads").appending(path: UUID().uuidString)
+        let other = base.appending(path: "Elsewhere").appending(path: UUID().uuidString)
+        for folder in [made, other] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: folder.appending(path: "loss.png"))
+        }
+        model.discardDownload(made.appending(path: "loss.png"))
+        model.discardDownload(other.appending(path: "loss.png"))
+        #expect(!FileManager.default.fileExists(atPath: made.path(percentEncoded: false)))
+        #expect(FileManager.default.fileExists(atPath: other.path(percentEncoded: false)))
+        try? FileManager.default.removeItem(at: base)
+    }
+
     @Test("The model keeps the network watcher's latest reading")
     func networkReadings() async throws {
         let model = try makeModel(defaults: freshDefaults())

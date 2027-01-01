@@ -173,6 +173,89 @@ public struct FileService: Sendable {
         }
     }
 
+    /// Downloads the file at `path` into `folder` on the phone, under the name `path`
+    /// ends with, replacing a file of that name there.
+    ///
+    /// - Parameters:
+    ///   - path: the file: an absolute path, or one inside the home folder. A link is
+    ///     followed to the file it leads to.
+    ///   - folder: an existing folder on the phone.
+    ///   - progress: told how many bytes have arrived, after each chunk.
+    /// - Returns: the file on the phone, its size, and the SHA-256 of the bytes received.
+    /// - Throws: `FileError.notAFile` for a folder, other `FileError`s, `CancellationError`
+    ///   when the task is cancelled, and what `homeFolder()` throws. Nothing is left on
+    ///   the phone when it fails.
+    public func download(
+        _ path: String,
+        into folder: URL,
+        progress: @escaping @Sendable (TransferProgress) -> Void = { _ in }
+    ) async throws -> DownloadResult {
+        let request = RemotePath.sftpPath(path)
+        let local = folder.appending(path: RemotePath.name(of: path))
+        return try await connection.withSFTP { sftp in
+            let remote: String
+            let total: Int64
+            do {
+                remote = try await sftp.getRealPath(atPath: request)
+                let attributes = try await sftp.getAttributes(at: remote)
+                guard FileMode.kind(attributes.permissions) == .file else {
+                    throw FileError.notAFile(path: path)
+                }
+                total = Int64(attributes.size ?? 0)
+            } catch {
+                throw FileError.from(error, path: path)
+            }
+            do {
+                let received = try await Self.receive(remote, to: local, total: total, over: sftp, progress: progress)
+                return DownloadResult(file: local, size: received.size, sha256: received.sha256)
+            } catch {
+                try? FileManager.default.removeItem(at: local)
+                if error is CancellationError {
+                    throw error
+                }
+                throw FileError.from(error, path: path)
+            }
+        }
+    }
+
+    /// Copies the remote file at `path` into a new local file, a chunk at a time, and
+    /// returns how many bytes came and their SHA-256.
+    private static func receive(
+        _ path: String,
+        to local: URL,
+        total: Int64,
+        over sftp: SFTPClient,
+        progress: @Sendable (TransferProgress) -> Void
+    ) async throws -> (size: Int64, sha256: String) {
+        guard FileManager.default.createFile(atPath: local.path(percentEncoded: false), contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let output = try FileHandle(forWritingTo: local)
+        defer { try? output.close() }
+        let file = try await sftp.openFile(filePath: path, flags: .read)
+        do {
+            var hasher = SHA256()
+            var offset: UInt64 = 0
+            progress(TransferProgress(done: 0, total: total))
+            while true {
+                try Task.checkCancellation()
+                let buffer = try await file.read(from: offset, length: UInt32(chunkSize))
+                guard buffer.readableBytes > 0 else { break }
+                let bytes = Data(buffer.readableBytesView)
+                try output.write(contentsOf: bytes)
+                hasher.update(data: bytes)
+                offset += UInt64(bytes.count)
+                let done = Int64(offset)
+                progress(TransferProgress(done: done, total: max(total, done)))
+            }
+            try await file.close()
+            return (Int64(offset), hex(hasher.finalize()))
+        } catch {
+            try? await file.close()
+            throw error
+        }
+    }
+
     /// A digest as lowercase hex digits, as `sha256sum` prints it.
     static func hex(_ digest: SHA256.Digest) -> String {
         digest.map { String(format: "%02x", $0) }.joined()

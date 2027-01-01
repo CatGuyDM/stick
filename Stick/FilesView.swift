@@ -1,4 +1,5 @@
 import Foundation
+import QuickLook
 import StickCore
 import SwiftUI
 import UIKit
@@ -72,8 +73,17 @@ struct FilesView: View {
 }
 
 /// One folder on the files host: its entries, newest first or by name, and files
-/// uploaded into it. Folders open, and every path can be copied.
+/// uploaded into it. Folders open, files open in Quick Look, and every path can be copied.
 struct FolderView: View {
+    /// A file coming to the phone for a look, and how much of it has come.
+    private struct Fetching: Equatable {
+        let entry: RemoteEntry
+        var fraction: Double
+    }
+
+    /// Files larger than this ask before they download: 50 MB.
+    private static let largeFileSize: UInt64 = 50_000_000
+
     /// The folder as asked for: an absolute path, one inside the home folder, or `~`.
     let path: String
 
@@ -85,6 +95,10 @@ struct FolderView: View {
     @State private var problem: String?
     @State private var prompt: HostKeyPrompt?
     @State private var pickingFiles = false
+    @State private var fetching: Fetching?
+    @State private var fetchTask: Task<Void, Never>?
+    @State private var previewURL: URL?
+    @State private var confirmingLarge: RemoteEntry?
 
     var body: some View {
         List {
@@ -92,6 +106,21 @@ struct FolderView: View {
                 Section {
                     Label(problem, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(Color.orange)
+                }
+            }
+            if let fetching {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Downloading \(fetching.entry.name)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        ProgressView(value: fetching.fraction)
+                        Button("Cancel") {
+                            fetchTask?.cancel()
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                    }
                 }
             }
             if let folder {
@@ -157,6 +186,27 @@ struct FolderView: View {
                 Task { await forgetKeyAndLoad() }
             }
         }
+        .confirmationDialog(
+            "Download a large file?",
+            isPresented: Binding(get: { confirmingLarge != nil }, set: { if !$0 { confirmingLarge = nil } }),
+            titleVisibility: .visible,
+            presenting: confirmingLarge
+        ) { entry in
+            Button("Download") {
+                fetch(entry)
+            }
+        } message: { entry in
+            Text(largeFileMessage(for: entry))
+        }
+        .quickLookPreview($previewURL)
+        .onChange(of: previewURL) { oldValue, newValue in
+            if newValue == nil, let oldValue {
+                model.discardDownload(oldValue)
+            }
+        }
+        .onDisappear {
+            fetchTask?.cancel()
+        }
     }
 
     /// The files uploaded into this folder since Stick started, until cleared.
@@ -197,8 +247,14 @@ struct FolderView: View {
                     }
                     .contextMenu { copyPathButton(entry.path) }
                 } else {
-                    RemoteEntryRow(entry: entry)
-                        .contextMenu { copyPathButton(entry.path) }
+                    Button {
+                        open(entry)
+                    } label: {
+                        RemoteEntryRow(entry: entry)
+                            .foregroundStyle(Color.primary)
+                    }
+                    .disabled(entry.kind != .file || fetching != nil)
+                    .contextMenu { copyPathButton(entry.path) }
                 }
             }
         } footer: {
@@ -226,6 +282,44 @@ struct FolderView: View {
     private func copyPathButton(_ path: String) -> some View {
         Button("Copy Path", systemImage: "doc.on.doc") {
             UIPasteboard.general.string = path
+        }
+    }
+
+    /// Why a large file asks before it downloads.
+    private func largeFileMessage(for entry: RemoteEntry) -> String {
+        let size = Int64(clamping: entry.size ?? 0).formatted(.byteCount(style: .file))
+        return "\(entry.name) is \(size), which can take a while over a phone connection."
+    }
+
+    /// Opens a file for a look, asking first when it is large.
+    private func open(_ entry: RemoteEntry) {
+        if let size = entry.size, size > Self.largeFileSize {
+            confirmingLarge = entry
+        } else {
+            fetch(entry)
+        }
+    }
+
+    /// Downloads a file, then shows it in Quick Look, which zooms pictures and can share
+    /// the file with another app or save it to Files.
+    private func fetch(_ entry: RemoteEntry) {
+        problem = nil
+        fetching = Fetching(entry: entry, fraction: 0)
+        fetchTask = Task {
+            do {
+                let file = try await model.download(entry.path) { fraction in
+                    if fetching?.entry == entry {
+                        fetching?.fraction = fraction
+                    }
+                }
+                fetching = nil
+                previewURL = file
+            } catch is CancellationError {
+                fetching = nil
+            } catch {
+                fetching = nil
+                problem = AppModel.message(for: error)
+            }
         }
     }
 

@@ -82,6 +82,13 @@ private func localFile(named name: String, bytes: Data) throws -> URL {
     return url
 }
 
+/// A new empty folder on this Mac, standing in for one on the phone.
+private func localFolder() throws -> URL {
+    let folder = URL.temporaryDirectory.appending(path: "FileServiceTests-inbox-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+}
+
 /// The SHA-256 of `bytes`, as sha256sum prints it.
 private func sha256(_ bytes: Data) -> String {
     SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -239,5 +246,56 @@ struct FileServiceTests {
             try await rig.service.upload(local, to: "a.txt")
         }
         #expect(try rig.names() == ["a.txt"])
+    }
+
+    @Test("A download arrives whole, with the SHA-256 of its bytes and steady progress")
+    func downloadsWhole() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        let bytes = Data((0..<300_000).map { _ in UInt8.random(in: 0...255) })
+        try bytes.write(to: rig.folder.appending(path: "loss.png"))
+        let inbox = try localFolder()
+        let reports = NIOLockedValueBox<[TransferProgress]>([])
+        let result = try await rig.service.download("loss.png", into: inbox) { progress in
+            reports.withLockedValue { $0.append(progress) }
+        }
+        #expect(result == DownloadResult(file: inbox.appending(path: "loss.png"), size: Int64(bytes.count), sha256: sha256(bytes)))
+        #expect(try Data(contentsOf: result.file) == bytes)
+        let seen = reports.withLockedValue { $0 }
+        #expect(seen.first == TransferProgress(done: 0, total: Int64(bytes.count)))
+        #expect(seen.last == TransferProgress(done: Int64(bytes.count), total: Int64(bytes.count)))
+        #expect(seen.count > 2)
+    }
+
+    @Test("A link downloads the file it leads to under the link's name, and an empty file downloads too")
+    func downloadsLinksAndEmptyFiles() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        try rig.makeFolder("runs")
+        try rig.write("abc", to: "runs/loss.png")
+        try rig.makeLink("latest.png", to: "runs/loss.png")
+        try rig.write("", to: "empty.txt")
+        let inbox = try localFolder()
+        let linked = try await rig.service.download("~/latest.png", into: inbox)
+        #expect(linked.file.lastPathComponent == "latest.png")
+        #expect(try Data(contentsOf: linked.file) == Data("abc".utf8))
+        let empty = try await rig.service.download("empty.txt", into: inbox)
+        #expect(empty.size == 0)
+        #expect(empty.sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+
+    @Test("A folder or a missing path isn't downloaded, and nothing is left on the phone")
+    func refusesNonFiles() async throws {
+        let rig = try await makeFileRig()
+        defer { Task { await rig.tearDown() } }
+        try rig.makeFolder("runs")
+        let inbox = try localFolder()
+        await #expect(throws: FileError.notAFile(path: "runs")) {
+            try await rig.service.download("runs", into: inbox)
+        }
+        await #expect(throws: FileError.notFound(path: "missing.png")) {
+            try await rig.service.download("missing.png", into: inbox)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: inbox.path(percentEncoded: false)).isEmpty)
     }
 }
