@@ -10,6 +10,7 @@ struct RunView: View {
     var body: some View {
         let model = self.model
         let run = model.blockRun
+        let issues = run.issues
         VStack(alignment: .leading, spacing: 12) {
             GroupBox {
                 ScrollView {
@@ -22,6 +23,26 @@ struct RunView: View {
                 .frame(height: 140)
             } label: {
                 Text("Block")
+            }
+
+            if !issues.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(issues, id: \.self) { issue in
+                        Label(issue.message, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(Color.orange)
+                    }
+                    HStack {
+                        if issues.contains(.codeFences) {
+                            Button("Remove Fences") { run.removeFences() }
+                        }
+                        if issues.contains(.windowsLineEndings) {
+                            Button("Fix Line Endings") { run.fixLineEndings() }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(run.isActive)
+                }
             }
 
             HStack {

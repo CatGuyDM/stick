@@ -43,12 +43,27 @@ final class RunModel {
         phase == .running || phase == .stopping
     }
 
+    /// What in the block could change what runs, for the Run screen to warn about.
+    var issues: [PasteIssue] {
+        PasteCheck.issues(in: block)
+    }
+
     /// Takes a newly pasted block, and clears the last run.
     func setBlock(_ text: String) {
         guard !isActive else { return }
         block = text
         clear()
         phase = .idle
+    }
+
+    /// Takes the code fences off the top and bottom of the block.
+    func removeFences() {
+        setBlock(PasteCheck.removingFences(from: block))
+    }
+
+    /// Turns the block's Windows line endings into plain line breaks.
+    func fixLineEndings() {
+        setBlock(PasteCheck.fixingLineEndings(in: block))
     }
 
     /// Runs the block over `connection`, and follows it until it ends.

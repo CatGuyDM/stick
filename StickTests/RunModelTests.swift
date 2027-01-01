@@ -75,6 +75,25 @@ struct RunModelTests {
         #expect(run.phase == .couldNotStart(message: BlockError.empty.message))
     }
 
+    @Test("A pasted block with curly quotes is flagged, and its fences can be taken off")
+    func pasteChecks() {
+        let run = RunModel()
+        run.setBlock("```bash\necho “hi”\n```\n")
+        #expect(run.issues == [.curlyQuotes(count: 2), .codeFences])
+        run.removeFences()
+        #expect(run.block == "echo “hi”\n")
+        #expect(run.issues == [.curlyQuotes(count: 2)])
+    }
+
+    @Test("Fixing line endings turns Windows ones into plain line breaks")
+    func lineEndingsFixed() {
+        let run = RunModel()
+        run.setBlock("echo a\r\necho b\r\n")
+        run.fixLineEndings()
+        #expect(run.block == "echo a\necho b\n")
+        #expect(run.issues.isEmpty)
+    }
+
     @Test("The bytes of a character still arriving are held back, and whole ones aren't")
     func wholeCharacters() {
         #expect(RunModel.wholeCharacterEnd(of: Array("ab".utf8)) == 2)
