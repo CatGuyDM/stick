@@ -1,8 +1,9 @@
+import Foundation
 import StickCore
 import SwiftUI
 
-/// The home screen: files shared to Stick, running a block, the terminal, files on the
-/// cluster, the SSH key and the cluster connection.
+/// The home screen: files shared to Stick, running a block, the terminal, Slurm jobs,
+/// files on the cluster, the SSH key and the cluster connection.
 struct ContentView: View {
     @Environment(AppModel.self) private var model
 
@@ -28,6 +29,11 @@ struct ContentView: View {
                         TerminalScreen()
                     } label: {
                         LabeledContent("Terminal", value: model.terminal.isActive ? "Open" : "")
+                    }
+                    NavigationLink {
+                        JobsView()
+                    } label: {
+                        LabeledContent("Jobs", value: maintenanceStatus)
                     }
                 }
                 Section {
@@ -64,6 +70,18 @@ struct ContentView: View {
     private var keyStatus: String {
         guard model.keyInfo != nil else { return "None" }
         return model.isUnlocked ? "Unlocked" : "Locked"
+    }
+
+    /// Maintenance today or tomorrow on the cluster, when Stick knows its schedule.
+    private var maintenanceStatus: String {
+        switch MaintenanceSchedule.known(forHost: model.profile.host)?.notice(at: .now) {
+        case .today:
+            "Maintenance today"
+        case .tomorrow:
+            "Maintenance tomorrow"
+        case nil:
+            ""
+        }
     }
 
     private var connectionStatus: String {
