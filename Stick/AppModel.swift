@@ -6,7 +6,7 @@ import StickCore
 
 /// What the screens share: the saved key and the vault that unlocks it, the cluster's
 /// connection profile, the connections for blocks and for files, the block being run,
-/// past runs, and the terminal's shell.
+/// past runs, the terminal's shell, and where the logs of jobs Stick has read are.
 @Observable
 final class AppModel {
     /// The words iOS shows when it asks for Face ID or the passcode.
@@ -31,6 +31,8 @@ final class AppModel {
     let vault: KeyVault
     let hostKeys: HostKeyStore
     let history: HistoryStore
+    /// Where the logs of jobs Stick has read are, for once Slurm no longer reports them.
+    let jobLogs: JobLogStore
     private let defaults: UserDefaults
     /// Where files shared from other apps wait, or `nil` without the App Group.
     private let sharedInbox: SharedInbox?
@@ -88,7 +90,8 @@ final class AppModel {
         hostKeys: HostKeyStore = HostKeyStore(),
         history: HistoryStore = HistoryStore(),
         defaults: UserDefaults = .standard,
-        sharedInbox: SharedInbox? = SharedInbox.inAppGroup()
+        sharedInbox: SharedInbox? = SharedInbox.inAppGroup(),
+        jobLogs: JobLogStore = JobLogStore()
     ) {
         let vault = KeyVault(store: store)
         let saved = defaults.data(forKey: Self.profileKey)
@@ -98,6 +101,7 @@ final class AppModel {
         self.vault = vault
         self.hostKeys = hostKeys
         self.history = history
+        self.jobLogs = jobLogs
         self.defaults = defaults
         self.sharedInbox = sharedInbox
         self.profile = profile

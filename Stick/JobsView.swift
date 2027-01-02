@@ -82,7 +82,11 @@ struct JobsView: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(jobs.queue) { job in
-                QueueJobRow(job: job)
+                NavigationLink {
+                    JobDetailView(job: .queued(job))
+                } label: {
+                    QueueJobRow(job: job)
+                }
             }
         } header: {
             Text("In the queue")
@@ -101,7 +105,11 @@ struct JobsView: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(jobs.recent) { job in
-                RecentJobRow(job: job)
+                NavigationLink {
+                    JobDetailView(job: .finished(job))
+                } label: {
+                    RecentJobRow(job: job)
+                }
             }
         } header: {
             Text("Finished in the last \(JobsModel.recentDays) days")
