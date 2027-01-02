@@ -1,8 +1,8 @@
 import StickCore
 import SwiftUI
 
-/// The home screen: files shared to Stick, running a block, files on the cluster, the SSH
-/// key and the cluster connection.
+/// The home screen: files shared to Stick, running a block, the terminal, files on the
+/// cluster, the SSH key and the cluster connection.
 struct ContentView: View {
     @Environment(AppModel.self) private var model
 
@@ -23,6 +23,11 @@ struct ContentView: View {
                         RunView()
                     } label: {
                         LabeledContent("Run a Block", value: model.blockRun.isActive ? "Running" : "")
+                    }
+                    NavigationLink {
+                        TerminalScreen()
+                    } label: {
+                        LabeledContent("Terminal", value: model.terminal.isActive ? "Open" : "")
                     }
                 }
                 Section {
