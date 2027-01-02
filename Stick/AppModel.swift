@@ -6,7 +6,7 @@ import StickCore
 
 /// What the screens share: the saved key and the vault that unlocks it, the cluster's
 /// connection profile, the connections for blocks and for files, the block being run,
-/// and past runs.
+/// past runs, and the terminal's shell.
 @Observable
 final class AppModel {
     /// The words iOS shows when it asks for Face ID or the passcode.
@@ -66,6 +66,9 @@ final class AppModel {
 
     /// The pasted block and its run, kept while screens come and go.
     let blockRun = RunModel()
+
+    /// The terminal's shell, kept while screens come and go.
+    let terminal = TerminalModel()
 
     /// Past runs, newest first, as the history last read them.
     private(set) var records: [RunRecord] = []
@@ -411,6 +414,12 @@ final class AppModel {
             await loadHistory()
         }
         await refresh()
+    }
+
+    /// Opens a shell for the terminal on the login host, unless one is opening or open.
+    /// The first shell connects, which asks for Face ID when the key is locked.
+    func openTerminal() {
+        terminal.open(on: connection)
     }
 
     /// Reads the saved runs again.
